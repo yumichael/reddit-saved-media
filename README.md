@@ -37,7 +37,7 @@ printf '%s\n' 'all-captured-posts' > "$state/cutoff.txt"
 launchctl kickstart "gui/$(id -u)/local.reddit-saved-media"
 ```
 
-The regular schedule works too. For future captures, include the first post from your previous processed capture so the scheduler can find the cutoff. A completed pass updates the cutoff and moves the input HTML into the local `processed` directory. The log records posts that need review.
+The regular schedule works too. For future captures, include the first post from your previous processed capture so the scheduler can find the cutoff. A completed pass updates the cutoff and moves the input HTML into the `Processed` subfolder of the capture inbox (`~/gdrive/Reddit Saved Media/Captures/Processed` by default). Keep these HTML snapshots to reconstruct the Saved-post list over time. The log records posts that need review.
 
 To check a capture without downloading, run the downloader in dry-run mode.
 

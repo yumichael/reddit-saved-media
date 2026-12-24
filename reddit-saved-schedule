@@ -26,8 +26,10 @@ def process(inbox, state, queue, mapping):
     cutoff_file = state / "cutoff.txt"
     if not cutoff_file.is_file() or not (cutoff := cutoff_file.read_text(encoding="utf-8").strip()):
         return 0
-    processed = state / "processed"
-    last_processed = max((path.name for path in processed.glob("reddit-saved-*.html")), default="")
+    processed = inbox / "Processed"
+    # Recognize captures completed by earlier installations as well.
+    last_processed = max((path.name for folder in (processed, state / "processed")
+                          for path in folder.glob("reddit-saved-*.html")), default="")
     captures = sorted(path for path in inbox.glob("reddit-saved-*.html") if path.name > last_processed)
     if not captures:
         return 0
