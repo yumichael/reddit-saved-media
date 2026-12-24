@@ -5,17 +5,20 @@ import argparse
 import fcntl
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE
+from reddit_saved_backup import backup_state
 
 
 TOOLS = Path(__file__).resolve().parent
 BACKFILL = "all-captured-posts"
 NEEDS_REVIEW = 3
+PENDING = 75
 
 
 def log(message):
@@ -99,7 +102,22 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        return process(args.inbox, args.state, args.queue, args.mapping or args.inbox.parent / DEFAULT_MAPPING.name)
+        mapping = args.mapping or args.inbox.parent / DEFAULT_MAPPING.name
+        status = process(args.inbox, args.state, args.queue, mapping)
+        if status in (0, PENDING):
+            # PENDING is also the normal batch-limit exit; preserve committed progress.
+            try:
+                with (args.state / "run.lock").open("a") as run_lock:
+                    fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if backup_state(args.state, args.inbox.parent / "Backup", mapping):
+                        log("Updated personal state backup")
+            except BlockingIOError:
+                log("State backup deferred because a downloader or organizer is active.")
+                return status or PENDING
+            except (OSError, sqlite3.Error) as error:
+                log(f"State backup failed: {error}")
+                return status or 1
+        return status
 
 
 if __name__ == "__main__":

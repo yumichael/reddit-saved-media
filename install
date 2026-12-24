@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent
 LABEL = "local.reddit-saved-media"
 SCRIPTS = (
     "reddit-saved-links", "reddit-saved-download", "reddit-saved-schedule",
-    "reddit_saved_config.py", "reddit_saved_metadata.py",
+    "reddit_saved_config.py", "reddit_saved_metadata.py", "reddit_saved_backup.py",
 )
 LAUNCHCTL = "/bin/launchctl"
 

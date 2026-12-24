@@ -89,7 +89,11 @@ The organizer keeps each queue filename and filesystem creation date when moving
 
 The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log`. Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. Posts are downloaded from oldest-saved to newest-saved, regardless of media type, with gallery and mixed-media items in their original order. A retryable interruption or a batch with more work can exit with status 75. A Reddit throttle response starts a cooldown before the next request.
 
-Keep capture HTML, media, the personal organizer mapping, the SQLite archive, cutoff, metadata index, logs, and any local per-post options out of Git. Back up `archive.sqlite3` and `cutoff.txt` separately if you need the download history and checkpoint on another Mac. Stop the job before copying its state.
+Keep capture HTML, media, the personal organizer mapping, the SQLite archive, cutoff, metadata index, logs, state backups, and any local per-post options out of Git.
+
+After a successful scheduled run (including a completed partial batch), the scheduler backs up the local SQLite archive, cutoff, organizer mapping, per-post picture-only options, and any saved original queue creation-date records. It creates a consistent SQLite snapshot locally, verifies the ZIP, and publishes it to `~/gdrive/Reddit Saved Media/Backup/reddit-saved-media-latest.zip` (the capture inbox's parent `Backup` folder for custom paths). It retains the previous valid ZIP when the state changes. Idle successful runs also check for changes, and unchanged backups are left alone.
+
+To restore on another Mac, stop the scheduled job and extract the ZIP into a temporary local folder. Restore `archive.sqlite3`, `cutoff.txt`, `picture-only-posts.txt` if present, and any queue creation-date records into the User Library state directory. Restore `organize.toml` to the personal mapping location if needed. Keep the processed captures and media queue in Google Drive. The ZIP contains a manifest of the backup contents and their SHA-256 digests.
 
 ```sh
 launchctl bootout "gui/$(id -u)/local.reddit-saved-media"
