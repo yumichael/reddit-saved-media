@@ -30,14 +30,7 @@
   const save = document.createElement("button");
   save.textContent = "Save captured Reddit posts";
   save.style.cssText = "color:#172122;background:white;padding:6px 10px;border-radius:4px";
-  const repair = document.createElement("button");
-  repair.textContent = "Repair earlier capture";
-  repair.style.cssText = save.style.cssText;
-  const fileInput = document.createElement("input");
-  fileInput.type = "file";
-  fileInput.accept = ".html,text/html";
-  fileInput.hidden = true;
-  control.append(status, save, repair, fileInput);
+  control.append(status, save);
   document.body.append(control);
 
   function directUrl(value, host) {
@@ -184,18 +177,6 @@
     return template.content;
   }
 
-  function readCapture(html) {
-    return [...inertHTML(html).querySelectorAll("shreddit-post")].map(card => {
-      const attributes = Object.fromEntries([...card.attributes].map(attr => [attr.name, attr.value]));
-      const sources = new Map([...card.querySelectorAll("a[data-reddit-media][href]")].map(a => {
-        const type = a.getAttribute("data-reddit-media");
-        const index = Number(a.getAttribute("data-gallery-index")) || undefined;
-        return [`${type}-${index || 0}`, {type, index, url: a.getAttribute("href")}];
-      }));
-      return {attributes, sources, gallerySize: Number(card.getAttribute("data-gallery-size")) || 0};
-    });
-  }
-
   async function enrich(entries) {
     const needed = entries.filter(entry => ["crosspost", "multi_media"].includes(entry.attributes["post-type"]) && !complete(entry));
     let blocked = false;
@@ -311,7 +292,7 @@
   });
   collectVisibleCards();
 
-  function exportEntries(entries, prefix) {
+  function exportEntries(entries) {
     const snapshot = document.implementation.createHTMLDocument("Captured Reddit Saved posts");
     const capturedAt = new Date().toISOString();
     snapshot.documentElement.setAttribute("data-captured-at", capturedAt);
@@ -332,42 +313,24 @@
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `reddit-${prefix}-${capturedAt.replace(/[:.]/g, "-")}.html`;
+    link.download = `reddit-saved-${capturedAt.replace(/[:.]/g, "-")}.html`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function saveEntries(entries, prefix) {
+  save.addEventListener("click", async () => {
     if (busy) return;
+    collectVisibleCards();
+    const entries = Array.from(cards.values()).sort((left, right) => position(left) - position(right));
     busy = true;
-    save.disabled = repair.disabled = true;
+    save.disabled = true;
     try {
       const result = await enrich(entries);
-      exportEntries(entries, prefix);
+      exportEntries(entries);
       status.textContent = `${entries.length} posts saved. ${result.recovered} sources recovered, ${result.noMedia} text-only, ${result.remaining} still unresolved.${result.blocked ? " Reddit stopped recovery." : ""}`;
     } finally {
       busy = false;
       save.disabled = cards.size === 0;
-      repair.disabled = false;
     }
-  }
-
-  save.addEventListener("click", () => {
-    collectVisibleCards();
-    saveEntries(Array.from(cards.values()).sort((left, right) => position(left) - position(right)), "saved");
-  });
-  repair.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", async () => {
-    const file = fileInput.files[0];
-    fileInput.value = "";
-    if (!file) return;
-    const entries = readCapture(await file.text()).filter(entry => ["crosspost", "multi_media"].includes(entry.attributes["post-type"]) ||
-      entry.attributes["content-href"]?.startsWith("https://i.imgur.com/") ||
-      entry.attributes["post-type"] === "gif" && entry.attributes["content-href"]?.startsWith("https://v.redd.it/"));
-    if (!entries.length) {
-      status.textContent = "No repairable post types found in that capture.";
-      return;
-    }
-    await saveEntries(entries, "repair");
   });
 })();

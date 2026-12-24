@@ -19,7 +19,7 @@ POST_PATH = re.compile(
     re.IGNORECASE,
 )
 REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com"}
-CAPTURE_NAME = re.compile(r"reddit-(?:saved|repair)-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z\.html")
+CAPTURE_NAME = re.compile(r"reddit-saved-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z\.html")
 
 
 def utc_timestamp(value):
