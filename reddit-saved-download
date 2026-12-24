@@ -18,7 +18,6 @@ from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
 
-
 LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
 GALLERY_DL = "gallery-dl"
 YT_DLP = "yt-dlp"
@@ -40,7 +39,9 @@ def note(message):
 def is_source(url, host, extension=None):
     parts = urlsplit(url)
     return (
-        parts.scheme == "https" and parts.netloc == host and not parts.fragment
+        parts.scheme == "https"
+        and parts.netloc == host
+        and not parts.fragment
         and (parts.path.endswith(extension) if extension else not parts.query)
     )
 
@@ -52,16 +53,20 @@ def media_for(post):
         return [(0, [source])]
     if kind == "gallery":
         indexed = {
-            item["index"]: item["url"] for item in post["sources"]
+            item["index"]: item["url"]
+            for item in post["sources"]
             if item["kind"] == "image" and is_source(item["url"], "i.redd.it")
         }
         expected = range(1, post["gallery_size"] + 1)
         if not expected or indexed.keys() != set(expected):
-            raise ValueError(f"gallery has {len(indexed)} source links for {len(expected) or 'an unknown number of'} slides")
+            raise ValueError(
+                f"gallery has {len(indexed)} source links for {len(expected) or 'an unknown number of'} slides"
+            )
         return [(index, [indexed[index]]) for index in expected]
     if kind == "video":
         manifests = [
-            item["url"] for item in post["sources"]
+            item["url"]
+            for item in post["sources"]
             if (item["kind"] == "dash" and is_source(item["url"], "v.redd.it", ".mpd"))
             or (item["kind"] == "hls" and is_source(item["url"], "v.redd.it", ".m3u8"))
         ]
@@ -117,8 +122,17 @@ def run_tool(command, timeout):
 
 def download_video(sources, work, picture_only):
     options = [
-        YT_DLP, "--ignore-config", "--no-playlist", "--socket-timeout", "20",
-        "--retries", "0", "--fragment-retries", "0", "--concurrent-fragments", "1",
+        YT_DLP,
+        "--ignore-config",
+        "--no-playlist",
+        "--socket-timeout",
+        "20",
+        "--retries",
+        "0",
+        "--fragment-retries",
+        "0",
+        "--concurrent-fragments",
+        "1",
     ]
     options.extend(["--ffmpeg-location", str(FFMPEG)])
     formats = []
@@ -133,11 +147,22 @@ def download_video(sources, work, picture_only):
         json.dump({"id": "source", "title": "source", "formats": formats}, metadata)
         metadata.flush()
         format_selector = "bv[acodec=none]" if picture_only else "bv*+ba/b"
-        run_tool([
-            *options, "--no-progress", "-S", "res,br", "-f", format_selector,
-            "--abort-on-unavailable-fragments", "-o", str(work / "source.%(ext)s"),
-            "--load-info-json", metadata.name,
-        ], 900)
+        run_tool(
+            [
+                *options,
+                "--no-progress",
+                "-S",
+                "res,br",
+                "-f",
+                format_selector,
+                "--abort-on-unavailable-fragments",
+                "-o",
+                str(work / "source.%(ext)s"),
+                "--load-info-json",
+                metadata.name,
+            ],
+            900,
+        )
 
 
 def download_item(post, index, sources, db, staging, queue, picture_only):
@@ -146,10 +171,22 @@ def download_item(post, index, sources, db, staging, queue, picture_only):
         if post["kind"] == "video":
             download_video(sources, work, picture_only)
         else:
-            run_tool([
-                GALLERY_DL, "--config-ignore", "--no-mtime", "--http-timeout", "20",
-                "--retries", "0", "-D", str(work), "--", sources[0],
-            ], 180)
+            run_tool(
+                [
+                    GALLERY_DL,
+                    "--config-ignore",
+                    "--no-mtime",
+                    "--http-timeout",
+                    "20",
+                    "--retries",
+                    "0",
+                    "-D",
+                    str(work),
+                    "--",
+                    sources[0],
+                ],
+                180,
+            )
         files = [path for path in work.iterdir() if path.is_file() and path.stat().st_size]
         if len(files) != 1 or not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", files[0].suffix):
             raise ValueError("expected one completed media file")
@@ -178,8 +215,16 @@ def main():
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--cutoff", help="stop before this post ID or permalink")
     selection.add_argument("--all", action="store_true", help="process every post in the supplied files")
-    selection.add_argument("--rename-queued", action="store_true", help="update names and metadata for files in the queue")
-    parser.add_argument("--metadata-html", type=Path, action="append", default=[], help="supplement post dates and authors from local HTML")
+    selection.add_argument(
+        "--rename-queued", action="store_true", help="update names and metadata for files in the queue"
+    )
+    parser.add_argument(
+        "--metadata-html",
+        type=Path,
+        action="append",
+        default=[],
+        help="supplement post dates and authors from local HTML",
+    )
     parser.add_argument("--dry-run", action="store_true", help="check source coverage without downloading")
     parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
