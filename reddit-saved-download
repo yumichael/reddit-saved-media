@@ -63,9 +63,17 @@ def video_manifests(url):
     return [url] if video_source(url) else []
 
 
+def confirmed_empty(post):
+    return (post.get("no_media", False) and post["kind"] in {"multi_media", "crosspost", "text"}
+            and not post["sources"] and not post["gallery_size"]
+            and not image_source(post["content_url"]) and not video_manifests(post["content_url"]))
+
+
 def media_for(post):
     kind = post["kind"]
     source = post["content_url"]
+    if confirmed_empty(post):
+        return []
     indexed = {}
     for item in post["sources"]:
         url = item["url"]
@@ -95,7 +103,7 @@ def validate_sources(sources):
 
 
 def resolve_crosspost(post, by_id, visited=frozenset()):
-    if post["kind"] != "crosspost" or post["post_id"] in visited:
+    if post["kind"] != "crosspost" or post["post_id"] in visited or confirmed_empty(post):
         return post
     try:
         if media_for(post):
@@ -269,23 +277,27 @@ def plan_items(posts, complete_capture, known_sources=None):
     by_id = known_sources | {post["post_id"]: post for post in complete_capture}
     ready = []
     unresolved = {}
+    resolved = {}
     for post in posts:
         post = resolve_crosspost(post, by_id)
         try:
             items = media_for(post)
         except ValueError as error:
             cached = known_sources.get(post["post_id"])
-            if cached:
+            if cached and not (confirmed_empty(cached) and (post["sources"] or post["gallery_size"])):
                 post = post | {field: cached[field] for field in ("kind", "content_url", "sources", "gallery_size")}
+                post["no_media"] = cached.get("no_media", False)
                 items = media_for(post)
             else:
                 unresolved[post["post_id"]] = str(error)
                 note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
                 continue
+        if items or confirmed_empty(post):
+            resolved[post["post_id"]] = post
         ready.extend((post, index, urls) for index, urls in items)
     ready.sort(key=lambda item: video_source(item[2][0]))
     note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata")
-    return ready, unresolved
+    return ready, unresolved, resolved
 
 
 def main():
@@ -321,7 +333,7 @@ def main():
     except subprocess.CalledProcessError as error:
         return error.returncode
     if args.dry_run:
-        ready, unresolved = plan_items(posts, complete_capture)
+        ready, unresolved, _ = plan_items(posts, complete_capture)
         return int(bool(unresolved))
 
     os.umask(0o077)
@@ -362,10 +374,12 @@ def main():
                 selected = {post["post_id"] for post in posts}
                 posts += [post for post in complete_capture if post["post_id"] in previous - selected]
             known_sources = {post_id: json.loads(details) for post_id, details in db.execute("SELECT post_id, details FROM resolved_sources")}
-            ready, unresolved = plan_items(posts, complete_capture, known_sources)
-            resolved = {post["post_id"]: post for post, _, _ in ready}
+            ready, unresolved, resolved = plan_items(posts, complete_capture, known_sources)
             with db:
                 db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())
+                db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
+                    (post_id,) for post_id, post in resolved.items() if confirmed_empty(post)
+                ))
                 db.executemany("INSERT OR REPLACE INTO resolved_sources VALUES (?, ?)", (
                     (post_id, json.dumps(post, ensure_ascii=False)) for post_id, post in resolved.items()
                     if post_id not in known_sources or post != known_sources[post_id]

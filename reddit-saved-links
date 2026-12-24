@@ -56,6 +56,7 @@ class Post:
     posted_at: str
     captured_at: str
     sources: list[dict] = field(default_factory=list)
+    no_media: bool = False
 
     @property
     def permalink(self):
@@ -112,6 +113,7 @@ class SavedPage(HTMLParser):
             fields.get("post-type") or "", fields.get("content-href") or "",
             int(size) if size.isdecimal() else 0,
             author, utc_timestamp(fields.get("created-timestamp")), self.captured_at,
+            no_media=fields.get("data-no-media") == "true",
         )
         self.posts.append(post)
         if modern:

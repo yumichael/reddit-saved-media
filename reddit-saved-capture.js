@@ -150,7 +150,22 @@
     }
   }
 
+  function confirmedTextOnly(card, source) {
+    if (!["text", "multi_media"].includes(source.attributes["post-type"]) || source.gallerySize || source.sources.size) return false;
+    const body = card.querySelector('shreddit-post-text-body, [slot="text-body"]');
+    if (!body?.textContent.trim()) return false;
+    if (body.querySelector("img, picture, figure, video, audio, source, iframe, embed, object, shreddit-player, gallery-carousel, faceplate-partial, [data-media-id], [data-lazy-src]")) return false;
+    if (card.querySelector('gallery-carousel, shreddit-player, shreddit-media-ui, video, audio, iframe, embed, object, img.media-lightbox-img, img[slot="image"], [slot="post-media"]')) return false;
+    return ![...body.querySelectorAll("a[href]")].some(link => {
+      try {
+        const url = new URL(link.getAttribute("href"), location.origin);
+        return ["i.redd.it", "v.redd.it", "i.imgur.com", "preview.redd.it"].includes(url.hostname) || /\.(?:jpe?g|png|gif|webp|avif|mp4|webm|mov|m3u8|mpd)$/i.test(url.pathname);
+      } catch { return true; }
+    });
+  }
+
   function complete(entry) {
+    if (entry.attributes["data-no-media"] === "true" && !entry.gallerySize && !entry.sources.size) return true;
     if (entry.gallerySize) {
       const positions = new Set([...entry.sources.values()].map(item => item.index));
       return Array.from({length: entry.gallerySize}, (_, index) => index + 1).every(index => positions.has(index));
@@ -209,6 +224,10 @@
         }
         const source = {attributes: Object.fromEntries([...card.attributes].map(attr => [attr.name, attr.value])), gallerySize: 0, sources: new Map()};
         captureMedia(card, source);
+        if (!entry.gallerySize && !entry.sources.size && confirmedTextOnly(card, source)) {
+          a["data-no-media"] = "true";
+          continue;
+        }
         const direct = imageOriginal(source.attributes["content-href"]);
         const video = directUrl(source.attributes["content-href"], "v.redd.it");
         if (["image", "gif", "video"].includes(source.attributes["post-type"]) && (direct || video)) {
@@ -225,7 +244,8 @@
       }
     }
     const remaining = needed.filter(entry => !complete(entry)).length;
-    return {recovered: needed.length - remaining, remaining, blocked};
+    const noMedia = needed.filter(entry => entry.attributes["data-no-media"] === "true").length;
+    return {recovered: needed.length - remaining - noMedia, noMedia, remaining, blocked};
   }
 
   function collect(card) {
@@ -324,7 +344,7 @@
     try {
       const result = await enrich(entries);
       exportEntries(entries, prefix);
-      status.textContent = `${entries.length} posts saved. ${result.recovered} sources recovered, ${result.remaining} still unresolved.${result.blocked ? " Reddit stopped recovery." : ""}`;
+      status.textContent = `${entries.length} posts saved. ${result.recovered} sources recovered, ${result.noMedia} text-only, ${result.remaining} still unresolved.${result.blocked ? " Reddit stopped recovery." : ""}`;
     } finally {
       busy = false;
       save.disabled = cards.size === 0;
