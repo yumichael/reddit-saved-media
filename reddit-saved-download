@@ -278,7 +278,8 @@ def plan_items(posts, complete_capture, known_sources=None):
     ready = []
     unresolved = {}
     resolved = {}
-    for post in posts:
+    # Captures list the newest saved posts first; download in reverse post order.
+    for post in reversed(posts):
         post = resolve_crosspost(post, by_id)
         try:
             items = media_for(post)
@@ -295,7 +296,6 @@ def plan_items(posts, complete_capture, known_sources=None):
         if items or confirmed_empty(post):
             resolved[post["post_id"]] = post
         ready.extend((post, index, urls) for index, urls in items)
-    ready.sort(key=lambda item: video_source(item[2][0]))
     note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata")
     return ready, unresolved, resolved
 

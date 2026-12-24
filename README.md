@@ -93,7 +93,7 @@ The organizer recovers the full post title from the local archive and truncates 
 
 ## Logs and local state
 
-The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log`. Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. A retryable interruption or a batch with more work can exit with status 75. A Reddit throttle response starts a cooldown before the next request.
+The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log`. Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. Posts are downloaded from oldest-saved to newest-saved, regardless of media type, with gallery and mixed-media items in their original order. A retryable interruption or a batch with more work can exit with status 75. A Reddit throttle response starts a cooldown before the next request.
 
 Keep capture HTML, media, the personal organizer mapping, the SQLite archive, cutoff, metadata index, logs, and any local per-post options out of Git. Back up `archive.sqlite3` and `cutoff.txt` separately if you need the download history and checkpoint on another Mac. Stop the job before copying its state.
 
