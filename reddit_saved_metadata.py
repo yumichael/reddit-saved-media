@@ -89,7 +89,7 @@ def filename_for(details, suffix):
     )
     # The seven metadata fields are space-free. Everything after them is title.
     prefix = " ".join(fields) + " "
-    room = max(0, 220 - len((prefix + suffix).encode("utf-8")))
+    room = max(0, 255 - len((prefix + suffix).encode("utf-8")))
     title = title.encode("utf-8")[:room].decode("utf-8", errors="ignore").rstrip(". ") or "Untitled"
     return f"{prefix}{title}{suffix}"
 
