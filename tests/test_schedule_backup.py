@@ -117,3 +117,30 @@ def test_backup_rejects_corrupt_zip_and_defers_pending_media(workspace):
     assert backup.read_manifest(bad_zip) is None
     assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
     assert backup.read_manifest(bad_zip) is not None
+
+
+def test_schedule_idle_run_drains_pending_staging_before_backup(workspace, stub_tools):
+    staging = workspace["state"] / "staging"
+    staging.mkdir()
+    fname = "r_origami u_alice posted-2026-11-17 id-p1 single downloaded-2026-12-24 image-1x1 Fold.png"
+    (staging / fname).write_bytes(b"staged-file")
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (post_id, item))")
+        db.execute("INSERT INTO media VALUES ('p1', 0, ?, 1)", (fname,))
+    (workspace["state"] / "cutoff.txt").write_text("p1\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (workspace["queue"] / fname).is_file()
+    assert not (staging / fname).exists()
+    assert (workspace["backup"] / backup.LATEST).is_file()
+

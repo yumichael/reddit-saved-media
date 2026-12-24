@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
 from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
+from reddit_saved_fs import atomic_write
+from reddit_saved_metadata import PublishError, publish_pending
 
 LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
 GALLERY_DL = "gallery-dl"
@@ -122,7 +124,13 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
         except ValueError:
             return post
         if items:
-            return post | {"content_url": original["content_url"], "sources": original["sources"], "gallery_size": original["gallery_size"]}
+            resolved_kind = original.get("resolved_kind") or original["kind"]
+            return post | {
+                "content_url": original["content_url"],
+                "sources": original["sources"],
+                "gallery_size": original["gallery_size"],
+                "resolved_kind": resolved_kind,
+            }
     return post
 
 
@@ -143,22 +151,6 @@ def set_up_archive(state):
     return db
 
 
-def publish_pending(db, staging, queue):
-    for post_id, index, filename in db.execute(
-        "SELECT post_id, item, filename FROM media WHERE pending = 1"
-    ).fetchall():
-        pending = staging / filename
-        if pending.exists():
-            destination = queue / filename
-            if destination.exists():
-                raise FileExistsError(f"Queue filename already exists: {filename}")
-            pending.rename(destination)
-        # A missing staging file means the atomic move already ran. Finder
-        # may have moved the completed file again before SQLite was updated.
-        with db:
-            db.execute("UPDATE media SET pending = 0 WHERE post_id = ? AND item = ?", (post_id, index))
-
-
 def run_tool(command, timeout):
     result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
@@ -170,7 +162,7 @@ def run_tool(command, timeout):
     return result.stdout
 
 
-def download_video(sources, work, picture_only):
+def download_video(sources, work, picture_only, gif_only=False):
     options = [
         YT_DLP,
         "--ignore-config",
@@ -180,13 +172,14 @@ def download_video(sources, work, picture_only):
         "--retries",
         "0",
         "--fragment-retries",
-        "0",
+        "2",
         "--concurrent-fragments",
         "1",
     ]
     options.extend(["--ffmpeg-location", str(FFMPEG)])
+    ordered = sorted(sources, key=lambda url: 0 if urlsplit(url).path.endswith(".mpd") else 1)
     formats = []
-    for number, source in enumerate(sources):
+    for number, source in enumerate(ordered):
         try:
             info = json.loads(run_tool([*options, "-J", "--", source], 90))
         except RateLimited:
@@ -196,12 +189,19 @@ def download_video(sources, work, picture_only):
         for format_info in info.get("formats", []):
             format_info["format_id"] = f"{number}-{format_info['format_id']}"
             formats.append(format_info)
+        if formats and urlsplit(source).path.endswith(".mpd"):
+            break
     if not formats:
         raise ValueError("video manifest listed no formats")
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8") as metadata:
-        json.dump({"id": "source", "title": "source", "formats": formats}, metadata)
-        metadata.flush()
-        format_selector = "bv[acodec=none]" if picture_only else "bv*+ba/b"
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8") as metadata_file:
+        json.dump({"id": "source", "title": "source", "extractor": "generic", "formats": formats}, metadata_file)
+        metadata_file.flush()
+        if picture_only:
+            format_selector = "bv[acodec=none]"
+        elif gif_only:
+            format_selector = "bv[acodec=none]/bv*"
+        else:
+            format_selector = "bv*+ba/b"
         run_tool(
             [
                 *options,
@@ -214,7 +214,7 @@ def download_video(sources, work, picture_only):
                 "-o",
                 str(work / "source.%(ext)s"),
                 "--load-info-json",
-                metadata.name,
+                metadata_file.name,
             ],
             900,
         )
@@ -224,15 +224,15 @@ def download_item(post, index, sources, db, staging, queue, picture_only):
     with tempfile.TemporaryDirectory(prefix=".work-", dir=staging) as folder:
         work = Path(folder)
         if video_source(sources[0]):
-            if post["kind"] != "video":
-                # Recovered HLS links can advertise only SD formats. Compare
-                # the corresponding source DASH manifest before selecting video.
-                dash_sources = [
-                    f"https://v.redd.it{urlsplit(source).path.rsplit('/', 1)[0]}/DASHPlaylist.mpd"
-                    for source in sources if urlsplit(source).path.endswith("/HLSPlaylist.m3u8")
-                ]
-                sources = list(dict.fromkeys([*sources, *dash_sources]))
-            download_video(sources, work, picture_only or post["kind"] != "video")
+            # Recovered HLS links can advertise only SD formats. Prefer
+            # the corresponding DASH manifest before falling back to HLS.
+            dash_sources = [
+                f"https://v.redd.it{urlsplit(source).path.rsplit('/', 1)[0]}/DASHPlaylist.mpd"
+                for source in sources if urlsplit(source).path.endswith("/HLSPlaylist.m3u8")
+            ]
+            sources = list(dict.fromkeys([*dash_sources, *sources]))
+            effective_kind = post.get("resolved_kind") or post["kind"]
+            download_video(sources, work, picture_only, gif_only=effective_kind == "gif")
         else:
             run_tool(
                 [
@@ -274,7 +274,17 @@ def read_media_plan(paths, cutoff=None):
 
 def plan_items(posts, complete_capture, known_sources=None):
     known_sources = known_sources or {}
-    by_id = known_sources | {post["post_id"]: post for post in complete_capture}
+    by_id = dict(known_sources)
+    for post in complete_capture:
+        post_id = post["post_id"]
+        if post_id not in by_id:
+            by_id[post_id] = post
+            continue
+        try:
+            if media_for(post) or confirmed_empty(post):
+                by_id[post_id] = post
+        except ValueError:
+            pass
     ready = []
     unresolved = {}
     resolved = {}
@@ -286,7 +296,11 @@ def plan_items(posts, complete_capture, known_sources=None):
         except ValueError as error:
             cached = known_sources.get(post["post_id"])
             if cached and not (confirmed_empty(cached) and (post["sources"] or post["gallery_size"])):
-                post = post | {field: cached[field] for field in ("kind", "content_url", "sources", "gallery_size")}
+                post = post | {
+                    field: cached[field]
+                    for field in ("kind", "content_url", "sources", "gallery_size")
+                }
+                post["resolved_kind"] = cached.get("resolved_kind", "")
                 post["no_media"] = cached.get("no_media", False)
                 items = media_for(post)
             else:
@@ -298,6 +312,21 @@ def plan_items(posts, complete_capture, known_sources=None):
         ready.extend((post, index, urls) for index, urls in items)
     note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata")
     return ready, unresolved, resolved
+
+
+def read_backoff(path):
+    if not path.is_file():
+        return 0
+    try:
+        until = int(path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        path.unlink(missing_ok=True)
+        note("Ignored corrupted backoff timestamp")
+        return 0
+    if until <= time.time():
+        path.unlink(missing_ok=True)
+        return 0
+    return until
 
 
 def main():
@@ -358,12 +387,14 @@ def main():
             note("Another download run is active")
             return PENDING
         backoff = args.state / "backoff-until"
-        if not args.rename_queued and backoff.is_file() and time.time() < int(backoff.read_text()):
+        if not args.rename_queued and read_backoff(backoff):
             note("Still in the cooldown after a Reddit throttle response")
             return PENDING
         picture_only_file = args.state / "picture-only-posts.txt"
         picture_only_ids = set(picture_only_file.read_text().split()) if picture_only_file.is_file() else set()
         db = set_up_archive(args.state)
+        publish_failed = False
+        mapping_error = False
         try:
             publish_pending(db, staging, args.queue)
             metadata.publish_renames(db, args.queue)
@@ -388,7 +419,10 @@ def main():
             if args.rename_queued:
                 renamed = metadata.rename_queued(db, args.queue, ready, FFMPEG)
                 metadata.export_index(db, args.state)
-                sync_mapping(mapping, db)
+                try:
+                    sync_mapping(mapping, db)
+                except (OSError, ValueError) as error:
+                    note(f"Could not update organizer subreddit mapping: {error}")
                 note(f"{renamed} queued files renamed; archive identifiers preserved")
                 return 0
             for post, index, urls in ready:
@@ -411,9 +445,13 @@ def main():
                     download_item(post, index, urls, db, staging, args.queue, post["post_id"] in picture_only_ids)
                     downloaded += 1
                 except RateLimited as error:
-                    backoff.write_text(str(int(time.time() + 7200)), encoding="ascii")
+                    atomic_write(backoff, f"{int(time.time() + 7200)}\n", 0o600)
                     note(f"{error}. Pausing downloads for at least two hours.")
                     retry = True
+                    break
+                except PublishError as error:
+                    publish_failed = True
+                    note(f"Aborting batch after queue publish error: {error}")
                     break
                 except (ValueError, OSError, subprocess.TimeoutExpired) as error:
                     failed += 1
@@ -431,17 +469,23 @@ def main():
                     if all((post_id, item) in completed for item in items)
                 ))
             metadata.export_index(db, args.state)
-            if sync_mapping(mapping, db):
-                note("Updated organizer subreddit mapping")
+            try:
+                if sync_mapping(mapping, db):
+                    note("Updated organizer subreddit mapping")
+            except (OSError, ValueError) as error:
+                mapping_error = True
+                note(f"Could not update organizer subreddit mapping: {error}")
         except (OSError, ValueError) as error:
             note(f"Could not finish download bookkeeping: {error}")
             return 1
         finally:
             db.close()
     note(f"{downloaded} queued, {archived} archived, {failed} download errors, {exhausted} items out of retries")
+    if publish_failed:
+        return 1
     if retry:
         return PENDING
-    return NEEDS_REVIEW if unresolved or failed or exhausted else 0
+    return NEEDS_REVIEW if unresolved or failed or exhausted or mapping_error else 0
 
 
 if __name__ == "__main__":

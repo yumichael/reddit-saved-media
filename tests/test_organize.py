@@ -120,3 +120,37 @@ def test_create_mapping_does_not_overwrite_existing(tmp_path):
     mapping.write_text('root = "/custom"\n[subreddits]\n', encoding="utf-8")
     assert config.create_mapping(mapping) is False
     assert "/custom" in mapping.read_text(encoding="utf-8")
+
+
+def test_sync_mapping_preserves_comments_and_preconfigured_entries(workspace):
+    initial = (
+        '# My personal header\n'
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Art group\n'
+        'preconfigured = "Art/Pre"\n'
+        'blank_kept = ""\n'
+        'Origami = "Art/Origami"\n'
+    )
+    workspace["mapping"].write_text(initial, encoding="utf-8")
+    _seed_archive_item(workspace, "p1", "origami", "f1.png")
+    _seed_archive_item(workspace, "p2", "generative", "f2.png")
+    _seed_archive_item(workspace, "p3", "3DPrinting", "f3.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        changed = config.sync_mapping(workspace["mapping"], db)
+        assert changed is True
+        # Second sync is a no-op.
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    updated = workspace["mapping"].read_text(encoding="utf-8")
+    assert "# My personal header" in updated
+    assert "# Art group" in updated
+    assert 'preconfigured = "Art/Pre"' in updated
+    assert 'blank_kept = ""' in updated
+    assert 'Origami = "Art/Origami"' in updated
+    assert '3DPrinting = ""' in updated
+    assert 'generative = ""' in updated
+    # Origami was already mapped case-insensitively, so no duplicate origami entry was appended.
+    assert updated.lower().count("origami =") == 1
+

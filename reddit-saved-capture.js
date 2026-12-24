@@ -209,14 +209,17 @@
           a["data-no-media"] = "true";
           continue;
         }
+        const targetType = source.attributes["post-type"];
         const direct = imageOriginal(source.attributes["content-href"]);
         const video = directUrl(source.attributes["content-href"], "v.redd.it");
-        if (["image", "gif", "video"].includes(source.attributes["post-type"]) && (direct || video)) {
+        if (["image", "gif", "video"].includes(targetType) && (direct || video)) {
           a["content-href"] = direct || video;
+          a["data-resolved-post-type"] = targetType;
         }
         if (complete(source)) {
           entry.gallerySize = source.gallerySize;
           entry.sources = source.sources;
+          if (targetType) a["data-resolved-post-type"] = targetType;
         }
       } catch (error) {
         console.warn("Saved media recovery:", id, error.message);

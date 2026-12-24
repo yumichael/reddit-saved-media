@@ -13,13 +13,14 @@ import sys
 import tempfile
 
 from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_MEDIA_HOME, DEFAULT_QUEUE, DEFAULT_STATE, create_mapping
+from reddit_saved_fs import atomic_write
 
 
 ROOT = Path(__file__).resolve().parent
 LABEL = "local.reddit-saved-media"
 SCRIPTS = (
     "reddit-saved-links", "reddit-saved-download", "reddit-saved-schedule",
-    "reddit_saved_config.py", "reddit_saved_metadata.py", "reddit_saved_backup.py",
+    "reddit_saved_config.py", "reddit_saved_fs.py", "reddit_saved_metadata.py", "reddit_saved_backup.py",
 )
 LAUNCHCTL = "/bin/launchctl"
 
@@ -32,17 +33,6 @@ def tool_path():
     directories = [str(Path(sys.executable).parent), *[str(Path(path).parent) for path in tools.values()]]
     directories += ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     return os.pathsep.join(dict.fromkeys(directories))
-
-
-def atomic_write(path, content, mode):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as temporary:
-        temporary.write(content)
-        replacement = Path(temporary.name)
-    try:
-        replacement.chmod(mode)
-        replacement.replace(path)
-    finally:
-        replacement.unlink(missing_ok=True)
 
 
 def launch_agent(state, inbox, queue, mapping, path):

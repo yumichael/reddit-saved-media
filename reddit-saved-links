@@ -57,6 +57,7 @@ class Post:
     captured_at: str
     sources: list[dict] = field(default_factory=list)
     no_media: bool = False
+    resolved_kind: str = ""
 
     @property
     def permalink(self):
@@ -114,6 +115,7 @@ class SavedPage(HTMLParser):
             int(size) if size.isdecimal() else 0,
             author, utc_timestamp(fields.get("created-timestamp")), self.captured_at,
             no_media=fields.get("data-no-media") == "true",
+            resolved_kind=fields.get("data-resolved-post-type") or "",
         )
         self.posts.append(post)
         if modern:
