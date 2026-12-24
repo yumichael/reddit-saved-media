@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Process a new local Reddit Saved capture after a cutoff has been set."""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+
+TOOLS = Path(__file__).resolve().parent
+DEFAULT_STATE = Path.home() / "Library/Application Support/Reddit Saved Media"
+DEFAULT_INBOX = Path.home() / "gdrive" / "Reddit Saved Captures"
+DEFAULT_QUEUE = Path.home() / "gdrive" / "Reddit Media Queue"
+BACKFILL = "all-captured-posts"
+NEEDS_REVIEW = 3
+
+
+def log(message):
+    print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}", flush=True)
+
+
+def process(inbox, state, queue):
+    cutoff_file = state / "cutoff.txt"
+    if not cutoff_file.is_file() or not (cutoff := cutoff_file.read_text(encoding="utf-8").strip()):
+        return 0
+    processed = state / "processed"
+    last_processed = max((path.name for path in processed.glob("reddit-saved-*.html")), default="")
+    captures = sorted(path for path in inbox.glob("reddit-saved-*.html") if path.name > last_processed)
+    if not captures:
+        return 0
+
+    backfill = cutoff == BACKFILL
+    snapshot = captures[0] if backfill else captures[-1]
+    plan = subprocess.run(
+        [TOOLS / "reddit-saved-links", "--media-plan", snapshot],
+        text=True, stdout=subprocess.PIPE,
+    )
+    if plan.returncode:
+        return plan.returncode
+    posts = [json.loads(line) for line in plan.stdout.split("\n") if line]
+
+    selection = ["--all"] if backfill else ["--cutoff", cutoff]
+    result = subprocess.run([
+        TOOLS / "reddit-saved-download", *selection, "--state", state,
+        "--queue", queue, snapshot,
+    ])
+    if result.returncode not in (0, NEEDS_REVIEW):
+        return result.returncode
+
+    if backfill:
+        indices = [post["feed_index"] for post in posts]
+    else:
+        list_check = subprocess.run(
+            [TOOLS / "reddit-saved-links", "--cutoff", cutoff, "--media-plan", snapshot],
+            text=True, stdout=subprocess.PIPE,
+        )
+        if list_check.returncode:
+            return list_check.returncode
+        selected = [json.loads(line) for line in list_check.stdout.split("\n") if line]
+        indices = [post["feed_index"] for post in posts[:len(selected) + 1]]
+    if indices and all(isinstance(index, int) for index in indices):
+        if indices != list(range(indices[0], indices[0] + len(indices))):
+            if not backfill:
+                log(f"{snapshot.name} has gaps before the cutoff. Kept the existing cutoff.")
+                return 1
+            log(f"{snapshot.name} has gaps in the feed indices.")
+    if result.returncode == NEEDS_REVIEW:
+        log(f"{snapshot.name}: some posts or source items need review. See the preceding log entries.")
+
+    processed.mkdir(exist_ok=True)
+    destination = processed / snapshot.name
+    if destination.exists():
+        log(f"Processed filename already exists: {snapshot.name}")
+        return 1
+    next_cutoff = state / ".cutoff-next"
+    next_cutoff.write_text(posts[0]["post_id"] + "\n", encoding="utf-8")
+    next_cutoff.replace(cutoff_file)
+    snapshot.rename(destination)
+    log(f"Processed {snapshot.name}. Updated cutoff to {posts[0]['post_id']}.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inbox", type=Path, default=DEFAULT_INBOX)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    args = parser.parse_args()
+    os.umask(0o077)
+    args.state.mkdir(parents=True, exist_ok=True)
+    with (args.state / "schedule.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return process(args.inbox, args.state, args.queue)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

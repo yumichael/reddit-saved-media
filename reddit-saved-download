@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Queue source media from a local Reddit Saved capture."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import reddit_saved_metadata as metadata
+
+
+LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
+GALLERY_DL = "gallery-dl"
+YT_DLP = "yt-dlp"
+FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+DEFAULT_QUEUE = Path.home() / "gdrive" / "Reddit Media Queue"
+DEFAULT_STATE = Path.home() / "Library/Application Support/Reddit Saved Media"
+PENDING = 75
+NEEDS_REVIEW = 3
+
+
+class RateLimited(ValueError):
+    pass
+
+
+def note(message):
+    print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}", flush=True)
+
+
+def is_source(url, host, extension=None):
+    parts = urlsplit(url)
+    return (
+        parts.scheme == "https" and parts.netloc == host and not parts.fragment
+        and (parts.path.endswith(extension) if extension else not parts.query)
+    )
+
+
+def media_for(post):
+    kind = post["kind"]
+    source = post["content_url"]
+    if kind in {"image", "gif", "link", "crosspost"} and is_source(source, "i.redd.it"):
+        return [(0, [source])]
+    if kind == "gallery":
+        indexed = {
+            item["index"]: item["url"] for item in post["sources"]
+            if item["kind"] == "image" and is_source(item["url"], "i.redd.it")
+        }
+        expected = range(1, post["gallery_size"] + 1)
+        if not expected or indexed.keys() != set(expected):
+            raise ValueError(f"gallery has {len(indexed)} source links for {len(expected) or 'an unknown number of'} slides")
+        return [(index, [indexed[index]]) for index in expected]
+    if kind == "video":
+        manifests = [
+            item["url"] for item in post["sources"]
+            if (item["kind"] == "dash" and is_source(item["url"], "v.redd.it", ".mpd"))
+            or (item["kind"] == "hls" and is_source(item["url"], "v.redd.it", ".m3u8"))
+        ]
+        if not manifests:
+            raise ValueError("source video manifest is absent")
+        return [(0, list(dict.fromkeys(manifests)))]
+    if kind in {"image", "gif", "crosspost", "multi_media"}:
+        raise ValueError("direct source is absent")
+    return []
+
+
+def set_up_archive(state):
+    db = sqlite3.connect(state / "archive.sqlite3")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS media "
+        "(post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, "
+        "PRIMARY KEY (post_id, item))"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS failures "
+        "(post_id TEXT, item INTEGER, attempts INTEGER NOT NULL, PRIMARY KEY (post_id, item))"
+    )
+    metadata.create_tables(db)
+    return db
+
+
+def publish_pending(db, staging, queue):
+    for post_id, index, filename in db.execute(
+        "SELECT post_id, item, filename FROM media WHERE pending = 1"
+    ).fetchall():
+        pending = staging / filename
+        if pending.exists():
+            destination = queue / filename
+            if destination.exists():
+                raise FileExistsError(f"Queue filename already exists: {filename}")
+            pending.rename(destination)
+        # A missing staging file means the atomic move already ran. Finder
+        # may have moved the completed file again before SQLite was updated.
+        with db:
+            db.execute("UPDATE media SET pending = 0 WHERE post_id = ? AND item = ?", (post_id, index))
+
+
+def run_tool(command, timeout):
+    result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+    if result.returncode:
+        if re.search(r"\b429\b|too many requests|blocked by network security", result.stderr, re.I):
+            raise RateLimited("Reddit returned a throttling or network-security response")
+        message = result.stderr.strip().splitlines()
+        detail = re.sub(r"https?://[^\s]+", "[URL]", message[-1]) if message else "No error details"
+        raise ValueError(f"{Path(command[0]).name} exited with status {result.returncode}: {detail[:250]}")
+    return result.stdout
+
+
+def download_video(sources, work, picture_only):
+    options = [
+        YT_DLP, "--ignore-config", "--no-playlist", "--socket-timeout", "20",
+        "--retries", "0", "--fragment-retries", "0", "--concurrent-fragments", "1",
+    ]
+    options.extend(["--ffmpeg-location", str(FFMPEG)])
+    formats = []
+    for number, source in enumerate(sources):
+        info = json.loads(run_tool([*options, "-J", "--", source], 90))
+        for format_info in info.get("formats", []):
+            format_info["format_id"] = f"{number}-{format_info['format_id']}"
+            formats.append(format_info)
+    if not formats:
+        raise ValueError("video manifest listed no formats")
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8") as metadata:
+        json.dump({"id": "source", "title": "source", "formats": formats}, metadata)
+        metadata.flush()
+        format_selector = "bv[acodec=none]" if picture_only else "bv*+ba/b"
+        run_tool([
+            *options, "--no-progress", "-S", "res,br", "-f", format_selector,
+            "--abort-on-unavailable-fragments", "-o", str(work / "source.%(ext)s"),
+            "--load-info-json", metadata.name,
+        ], 900)
+
+
+def download_item(post, index, sources, db, staging, queue, picture_only):
+    with tempfile.TemporaryDirectory(prefix=".work-", dir=staging) as folder:
+        work = Path(folder)
+        if post["kind"] == "video":
+            download_video(sources, work, picture_only)
+        else:
+            run_tool([
+                GALLERY_DL, "--config-ignore", "--no-mtime", "--http-timeout", "20",
+                "--retries", "0", "-D", str(work), "--", sources[0],
+            ], 180)
+        files = [path for path in work.iterdir() if path.is_file() and path.stat().st_size]
+        if len(files) != 1 or not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", files[0].suffix):
+            raise ValueError("expected one completed media file")
+        details = metadata.describe_file(post, index, sources, files[0], FFMPEG, datetime.now(timezone.utc))
+        filename = metadata.filename_for(details, files[0].suffix.lower())
+        pending = staging / filename
+        files[0].rename(pending)
+        with db:
+            db.execute("INSERT INTO media VALUES (?, ?, ?, 1)", (post["post_id"], index, filename))
+            db.execute("DELETE FROM failures WHERE post_id = ? AND item = ?", (post["post_id"], index))
+            metadata.write_metadata(db, details)
+        publish_pending(db, staging, queue)
+
+
+def read_media_plan(paths, cutoff=None):
+    command = [str(LINKS), "--media-plan"]
+    if cutoff:
+        command.extend(["--cutoff", cutoff])
+    result = subprocess.run([*command, "--", *map(str, paths)], stdout=subprocess.PIPE, text=True, check=True)
+    return [json.loads(line) for line in result.stdout.split("\n") if line]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("html", type=Path, nargs="+")
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--cutoff", help="stop before this post ID or permalink")
+    selection.add_argument("--all", action="store_true", help="process every post in the supplied files")
+    selection.add_argument("--rename-queued", action="store_true", help="update names and metadata for files in the queue")
+    parser.add_argument("--metadata-html", type=Path, action="append", default=[], help="supplement post dates and authors from local HTML")
+    parser.add_argument("--dry-run", action="store_true", help="check source coverage without downloading")
+    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--batch-size", type=int, default=100, help="maximum source items attempted per run")
+    parser.add_argument("--interval", type=float, default=3, help="seconds between source items")
+    args = parser.parse_args()
+    if args.batch_size < 1 or args.interval < 0:
+        parser.error("batch size must be positive and interval must be nonnegative")
+
+    try:
+        posts = read_media_plan(args.html, args.cutoff)
+        supplemental = read_media_plan(args.metadata_html) if args.metadata_html else []
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+    ready = []
+    unresolved = 0
+    for post in posts:
+        try:
+            ready.extend((post, index, urls) for index, urls in media_for(post))
+        except ValueError as error:
+            unresolved += 1
+            note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
+    ready.sort(key=lambda item: item[0]["kind"] == "video")
+    note(f"{len(ready)} source items ready, {unresolved} posts with missing source metadata")
+    if args.dry_run:
+        return int(bool(unresolved))
+
+    os.umask(0o077)
+    try:
+        args.queue.mkdir(parents=args.queue != DEFAULT_QUEUE, exist_ok=True)
+    except OSError as error:
+        note(f"Queue is unavailable: {error}")
+        return 1
+    staging = args.state / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    downloaded = 0
+    failed = 0
+    archived = 0
+    exhausted = 0
+    attempts = 0
+    retry = False
+    with (args.state / "run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            note("Another download run is active")
+            return PENDING
+        backoff = args.state / "backoff-until"
+        if not args.rename_queued and backoff.is_file() and time.time() < int(backoff.read_text()):
+            note("Still in the cooldown after a Reddit throttle response")
+            return PENDING
+        picture_only_file = args.state / "picture-only-posts.txt"
+        picture_only_ids = set(picture_only_file.read_text().split()) if picture_only_file.is_file() else set()
+        db = set_up_archive(args.state)
+        try:
+            publish_pending(db, staging, args.queue)
+            metadata.publish_renames(db, args.queue)
+            metadata.remember_posts(db, supplemental)
+            metadata.remember_posts(db, posts)
+            ready = [(metadata.add_post_metadata(db, post), index, urls) for post, index, urls in ready]
+            if args.rename_queued:
+                renamed = metadata.rename_queued(db, args.queue, ready, FFMPEG)
+                metadata.export_index(db, args.state)
+                note(f"{renamed} queued files renamed; archive identifiers preserved")
+                return 0
+            for post, index, urls in ready:
+                key = post["post_id"], index
+                if db.execute("SELECT 1 FROM media WHERE post_id = ? AND item = ?", key).fetchone():
+                    archived += 1
+                    continue
+                prior = db.execute("SELECT attempts FROM failures WHERE post_id = ? AND item = ?", key).fetchone()
+                previous_attempts = prior[0] if prior else 0
+                if previous_attempts >= 3:
+                    exhausted += 1
+                    continue
+                if attempts >= args.batch_size:
+                    retry = True
+                    break
+                if attempts:
+                    time.sleep(args.interval)
+                attempts += 1
+                try:
+                    download_item(post, index, urls, db, staging, args.queue, post["post_id"] in picture_only_ids)
+                    downloaded += 1
+                except RateLimited as error:
+                    backoff.write_text(str(int(time.time() + 7200)), encoding="ascii")
+                    note(f"{error}. Pausing downloads for at least two hours.")
+                    retry = True
+                    break
+                except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    failed += 1
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO failures VALUES (?, ?, ?)", (*key, previous_attempts + 1))
+                    retry |= previous_attempts < 2
+                    note(f"https://www.reddit.com/comments/{post['post_id']}/ item {index}: {error}")
+            metadata.export_index(db, args.state)
+        finally:
+            db.close()
+    note(f"{downloaded} queued, {archived} archived, {failed} download errors, {exhausted} items out of retries")
+    if retry:
+        return PENDING
+    return NEEDS_REVIEW if unresolved or failed or exhausted else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

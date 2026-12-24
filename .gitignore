@@ -1,0 +1,36 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+/tmp/
+/.venv/
+/Reddit Saved Captures/
+/Reddit Media Queue/
+reddit-saved-*.html
+*_files/
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.log
+cutoff.txt
+.cutoff-next
+backoff-until
+run.lock
+schedule.lock
+picture-only-posts.txt
+media-metadata.jsonl
+.env
+.env.*
+*.cookies
+cookies.txt
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.avif
+*.gif
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.part

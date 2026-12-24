@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Install Reddit Saved Media as a per-user macOS LaunchAgent."""
+
+import argparse
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parent
+LABEL = "local.reddit-saved-media"
+STATE = Path.home() / "Library/Application Support/Reddit Saved Media"
+INBOX = Path.home() / "gdrive/Reddit Saved Captures"
+QUEUE = Path.home() / "gdrive/Reddit Media Queue"
+SCRIPTS = ("reddit-saved-links", "reddit-saved-download", "reddit-saved-schedule", "reddit_saved_metadata.py")
+LAUNCHCTL = "/bin/launchctl"
+
+
+def tool_path():
+    tools = {name: shutil.which(name) for name in ("gallery-dl", "yt-dlp", "ffmpeg")}
+    missing = [name for name, path in tools.items() if not path]
+    if missing:
+        raise OSError(f"Install these tools and make them available on PATH: {', '.join(missing)}")
+    directories = [str(Path(sys.executable).parent), *[str(Path(path).parent) for path in tools.values()]]
+    directories += ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    return os.pathsep.join(dict.fromkeys(directories))
+
+
+def atomic_write(path, content, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as temporary:
+        temporary.write(content)
+        replacement = Path(temporary.name)
+    try:
+        replacement.chmod(mode)
+        replacement.replace(path)
+    finally:
+        replacement.unlink(missing_ok=True)
+
+
+def launch_agent(state, inbox, queue, path):
+    with (ROOT / "launchd" / f"{LABEL}.plist").open("rb") as template:
+        definition = plistlib.load(template)
+    definition["ProgramArguments"] = [
+        str(state / "bin/reddit-saved-schedule"),
+        "--state", str(state), "--inbox", str(inbox), "--queue", str(queue),
+    ]
+    definition["EnvironmentVariables"] = {"PATH": path}
+    definition["StandardOutPath"] = definition["StandardErrorPath"] = str(state / "run.log")
+    return plistlib.dumps(definition)
+
+
+def install(state, inbox, queue, launchagents, load=True):
+    path = tool_path()
+    for folder in (inbox, queue):
+        if not folder.parent.is_dir():
+            raise OSError(f"Create or mount the parent folder first: {folder.parent}")
+        folder.mkdir(exist_ok=True)
+    scripts = state / "bin"
+    scripts.mkdir(parents=True, exist_ok=True)
+    launchagents.mkdir(parents=True, exist_ok=True)
+    plist = launchagents / f"{LABEL}.plist"
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{LABEL}"
+
+    with ExitStack() as locks:
+        for lock_name in ("schedule.lock", "run.lock"):
+            lock = locks.enter_context((state / lock_name).open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise OSError("A download run is active. Retry the installer after it exits.") from error
+
+        definition = launch_agent(state, inbox, queue, path)
+        with tempfile.NamedTemporaryFile(suffix=".plist") as test:
+            test.write(definition)
+            test.flush()
+            subprocess.run(["/usr/bin/plutil", "-lint", "-s", test.name], check=True)
+
+        for script in SCRIPTS:
+            mode = 0o600 if script.endswith(".py") else 0o700
+            atomic_write(scripts / script, (ROOT / script).read_bytes(), mode)
+        atomic_write(plist, definition, 0o600)
+
+        if load:
+            installed = subprocess.run([LAUNCHCTL, "print", service], capture_output=True)
+            if installed.returncode == 0:
+                subprocess.run([LAUNCHCTL, "bootout", service], check=True)
+    if load:
+        subprocess.run([LAUNCHCTL, "bootstrap", domain, plist], check=True)
+    return plist
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=STATE)
+    parser.add_argument("--inbox", type=Path, default=INBOX)
+    parser.add_argument("--queue", type=Path, default=QUEUE)
+    parser.add_argument("--no-load", action="store_true", help="install files for loading later")
+    args = parser.parse_args()
+    if sys.platform != "darwin" or sys.version_info < (3, 10):
+        parser.error("Installation requires macOS with Python 3.10 or newer.")
+
+    os.umask(0o077)
+    state, inbox, queue = (path.expanduser().absolute() for path in (args.state, args.inbox, args.queue))
+    try:
+        plist = install(state, inbox, queue, Path.home() / "Library/LaunchAgents", load=not args.no_load)
+    except (OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Installation failed: {error}\n")
+    print(f"Capture inbox: {inbox}")
+    print(f"Media queue: {queue}")
+    print(f"Log: {state / 'run.log'}")
+    print(f"LaunchAgent {'installed' if args.no_load else 'loaded'}: {plist}")
+
+
+if __name__ == "__main__":
+    main()
