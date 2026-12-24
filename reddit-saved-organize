@@ -87,6 +87,37 @@ def rename_exclusive(source, destination):
         raise OSError(error, os.strerror(error), str(destination))
 
 
+class AttrList(ctypes.Structure):
+    _fields_ = [
+        ("bitmapcount", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+        ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+        ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+        ("forkattr", ctypes.c_uint32),
+    ]
+
+
+class Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+def preserve_creation_time(source, destination):
+    # copy2 preserves modification time but macOS creation time requires setattrlist.
+    stat = source.stat()
+    if destination.stat().st_birthtime == stat.st_birthtime:
+        return
+    nanoseconds = getattr(stat, "st_birthtime_ns", round(stat.st_birthtime * 1_000_000_000))
+    attributes = AttrList(5, 0, 0x00000200, 0, 0, 0, 0)  # ATTR_CMN_CRTIME
+    timestamp = Timespec(*divmod(nanoseconds, 1_000_000_000))
+    setattrlist = ctypes.CDLL(None, use_errno=True).setattrlist
+    setattrlist.argtypes = (ctypes.c_char_p, ctypes.POINTER(AttrList), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    setattrlist.restype = ctypes.c_int
+    if setattrlist(os.fsencode(destination), ctypes.byref(attributes), ctypes.byref(timestamp), ctypes.sizeof(timestamp), 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+    if destination.stat().st_birthtime != stat.st_birthtime:
+        raise OSError(f"Unable to preserve creation date: {destination}")
+
+
 def move_exclusive(source, destination):
     try:
         rename_exclusive(source, destination)
@@ -98,6 +129,7 @@ def move_exclusive(source, destination):
             staging = Path(file.name)
         try:
             shutil.copy2(source, staging)
+            preserve_creation_time(source, staging)
             rename_exclusive(staging, destination)
             source.unlink()
         finally:
@@ -140,6 +172,7 @@ def recover_moves(db, queue, dry_run):
                 if exists(source):
                     if source.is_symlink() or not source.is_file() or not filecmp.cmp(source, destination, shallow=False):
                         raise FileExistsError(f"Source and destination both exist: {destination}")
+                    preserve_creation_time(source, destination)
                     source.unlink()
                 finish_move(db, key)
                 completed.add(key)
@@ -203,8 +236,7 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
                 invalid[subreddit] = str(error)
                 skipped[subreddit] += 1
                 continue
-            filename = metadata.filename_for(details, source.suffix.lower(), organized=True)
-            destination = target_folder / filename
+            destination = target_folder / source.name
             if exists(destination):
                 raise FileExistsError(f"Destination already exists: {destination}")
 

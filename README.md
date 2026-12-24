@@ -56,7 +56,7 @@ The archive records posts with missing source information and retries them when 
 The default queue is `~/gdrive/Reddit Saved Media/Media Queue`. Organize files with the manual script or move them out in Finder. The archive keys each file by Reddit post ID and gallery item, so moving it out of the queue does not result in a new download.
 
 ```text
-r_origami u_example posted-2026-11-17 id-abc123 downloaded-2026-12-24 item-03of05 image-2424x2424 Folded vespa.jpg
+r_origami u_example posted-2026-11-17 id-abc123 item-03of05 downloaded-2026-12-24 image-2424x2424 Folded vespa.jpg
 ```
 
 The first seven fields have no spaces. Use `filename.split(" ", 7)` in Python to get those fields and the remaining title. `u_[deleted]` and `u_[unknown]` distinguish a Reddit deleted-author marker from an absent author. Post and download dates are UTC. The full title, permalink, sources, capture time, and available media properties are in the local `media-metadata.jsonl` export.
@@ -83,13 +83,7 @@ Run these commands from the checkout when you want to organize the queue. The fi
 ./reddit-saved-organize
 ```
 
-Organized filenames begin with the UTC download date, the UTC post timestamp (to the second), and the post ID. Sorting by filename orders posts by timestamp within each download date.
-
-```text
-2026-12-24 posted-2026-11-17T143012Z id-abc123 r_origami u_example item-03of05 image-2424x2424 Folded vespa.jpg
-```
-
-The organizer recovers the full post title from the local archive and truncates the complete filename to 255 UTF-8 bytes. It reports unmapped subreddits, invalid or unavailable destination folders, and destination conflicts, shares the downloader's lock, and records organized paths in the archive and metadata export. Files already moved through Finder remain in the download archive.
+The organizer keeps each queue filename and filesystem creation date when moving the file. Sort by Date Created in Finder to browse by creation order. It reports unmapped subreddits, invalid or unavailable destination folders, and destination conflicts, shares the downloader's lock, and records organized paths in the archive and metadata export. Files already moved through Finder remain in the download archive.
 
 ## Logs and local state
 

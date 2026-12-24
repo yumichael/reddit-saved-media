@@ -63,7 +63,7 @@ def describe_file(post, index, sources, path, ffmpeg, downloaded_at):
     }
 
 
-def filename_for(details, suffix, *, organized=False):
+def filename_for(details, suffix):
     subreddit = re.sub(r"[^A-Za-z0-9_]", "_", details["subreddit"])[:32] or "reddit"
     author = details["author"] or "[unknown]"
     if author not in {"[unknown]", "[deleted]"}:
@@ -86,13 +86,7 @@ def filename_for(details, suffix, *, organized=False):
     posted_field = f"posted-{(details['posted_at'] or 'unknown')[:10]}"
     post_id = f"id-{details['post_id']}"
     downloaded = details["downloaded_at"][:10]
-    if organized:
-        if details["posted_at"]:
-            posted_at = datetime.fromisoformat(details["posted_at"]).astimezone(timezone.utc)
-            posted_field = f"posted-{posted_at:%Y-%m-%dT%H%M%SZ}"
-        fields = (downloaded, posted_field, post_id, subreddit_field, author_field, position, media)
-    else:
-        fields = (subreddit_field, author_field, posted_field, post_id, f"downloaded-{downloaded}", position, media)
+    fields = (subreddit_field, author_field, posted_field, post_id, position, f"downloaded-{downloaded}", media)
     # The seven metadata fields are space-free. Everything after them is title.
     prefix = " ".join(fields) + " "
     room = max(0, 255 - len((prefix + suffix).encode("utf-8")))
