@@ -57,7 +57,7 @@ The first seven fields have no spaces. Use `filename.split(" ", 7)` in Python to
 
 ## Organize the queue manually
 
-The organizer requires Python 3.11 or newer. Edit your personal `~/gdrive/Reddit Saved Media/organize.toml` to set the root for organized files and map subreddits to relative destination folders.
+The organizer uses Python 3.11 or newer for its built-in TOML parser (`tomllib`). It uses the `python3` on your `PATH`. Edit your personal `~/gdrive/Reddit Saved Media/organize.toml` to set the root for organized files and map subreddits to relative destination folders.
 
 ```toml
 root = "~/gdrive/Media"
@@ -68,22 +68,22 @@ generative = "Art/Generative"
 fractals = ""
 ```
 
-Subreddit names are matched case-insensitively. Blank or absent destinations leave files in the queue. Use nested relative paths to organize files under the configured root.
+Subreddit names are matched case-insensitively. Each destination must be an existing folder under the configured root. Blank, absent, invalid, or nonexistent destinations leave the corresponding files in the queue.
 
-Run these commands from the checkout when you want to organize the queue. The first previews the moves. The second creates mapped folders and moves the files.
+Run these commands from the checkout when you want to organize the queue. The first previews the moves. The second moves files into existing mapped folders.
 
 ```sh
 ./reddit-saved-organize --dry-run
 ./reddit-saved-organize
 ```
 
-Organized filenames begin with the download date and then the post date.
+Organized filenames begin with the UTC download date, the UTC post timestamp (to the second), and the post ID. Sorting by filename orders posts by timestamp within each download date.
 
 ```text
-2026-12-24 posted-2026-11-17 r_origami u_example id-abc123 item-03of05 image-2424x2424 Folded vespa.jpg
+2026-12-24 posted-2026-11-17T143012Z id-abc123 r_origami u_example item-03of05 image-2424x2424 Folded vespa.jpg
 ```
 
-The organizer recovers the full post title from the local archive and truncates the complete filename to 255 UTF-8 bytes. It reports unmapped subreddits and destination conflicts, shares the downloader's lock, and records organized paths in the archive and metadata export. Files already moved through Finder remain in the download archive.
+The organizer recovers the full post title from the local archive and truncates the complete filename to 255 UTF-8 bytes. It reports unmapped subreddits, invalid or unavailable destination folders, and destination conflicts, shares the downloader's lock, and records organized paths in the archive and metadata export. Files already moved through Finder remain in the download archive.
 
 ## Logs and local state
 

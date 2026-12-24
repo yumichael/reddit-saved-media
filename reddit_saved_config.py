@@ -22,7 +22,7 @@ def create_mapping(path, subreddits=()):
                 '# Set the root containing your organized folders.\n'
                 '# An absolute path or a path beginning with ~/ is supported.\n'
                 'root = ""\n\n'
-                '# Paths are relative to root. Blank destinations leave files in the queue.\n'
+                '# Specify existing folders relative to root. Blank destinations leave files in the queue.\n'
                 '[subreddits]\n'
             )
             for name in sorted(names.values(), key=str.casefold):

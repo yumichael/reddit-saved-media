@@ -39,28 +39,37 @@ def read_mapping(path):
     if not isinstance(entries, dict):
         raise ValueError("subreddits must be a TOML table.")
     folders = {}
+    invalid = {}
     for name, value in entries.items():
         key = name.casefold()
         if key in folders:
-            raise ValueError(f"Duplicate subreddit mapping: {name}")
+            invalid[key] = "Duplicate subreddit mapping."
+            continue
+        folders[key] = None
         if not isinstance(value, str):
-            raise ValueError(f"Destination for {name} must be a folder path string.")
-        folder = Path(value) if value.strip() else None
-        if folder and (folder.is_absolute() or ".." in folder.parts):
-            raise ValueError(f"Destination for {name} must be relative to root without '..'.")
+            invalid[key] = "Destination must be a folder path string."
+            continue
+        if not value.strip():
+            continue
+        folder = Path(value)
+        if folder.is_absolute() or ".." in folder.parts:
+            invalid[key] = "Destination must be relative to root without '..'."
+            continue
         folders[key] = folder
-    if any(folders.values()) and root is None:
-        raise ValueError("Set root in organize.toml before assigning destinations.")
-    return root, folders
+    return root, folders, invalid
 
 
 def destination_folder(root, relative, queue):
+    if root is None:
+        raise ValueError("Set root in organize.toml.")
     directory = root / relative
     resolved = directory.resolve()
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError(f"Destination escapes the configured root: {directory}")
     if resolved.is_relative_to(queue.resolve()):
         raise ValueError(f"Destination is inside the media queue: {directory}")
+    if not directory.is_dir():
+        raise ValueError(f"Destination folder is missing or is not a directory: {directory}")
     return directory
 
 
@@ -146,7 +155,7 @@ def recover_moves(db, queue, dry_run):
     return completed, issues
 
 
-def organize(db, queue, state, root, folders, dry_run):
+def organize(db, queue, state, root, folders, invalid, dry_run):
     if not dry_run:
         metadata.create_tables(db)
         metadata.publish_renames(db, queue)
@@ -160,6 +169,7 @@ def organize(db, queue, state, root, folders, dry_run):
         )
     }
     unmapped = Counter()
+    skipped = Counter()
     moved = 0
     for source in sorted(queue.iterdir()):
         if source.name.startswith(".") or not source.is_file():
@@ -180,11 +190,19 @@ def organize(db, queue, state, root, folders, dry_run):
         try:
             details = json.loads(stored_details)
             subreddit = details["subreddit"].casefold()
+            if subreddit in invalid:
+                skipped[subreddit] += 1
+                continue
             relative = folders.get(subreddit)
             if relative is None:
                 unmapped[subreddit] += 1
                 continue
-            target_folder = destination_folder(root, relative, queue)
+            try:
+                target_folder = destination_folder(root, relative, queue)
+            except (OSError, ValueError, RuntimeError) as error:
+                invalid[subreddit] = str(error)
+                skipped[subreddit] += 1
+                continue
             filename = metadata.filename_for(details, source.suffix.lower(), organized=True)
             destination = target_folder / filename
             if exists(destination):
@@ -193,8 +211,6 @@ def organize(db, queue, state, root, folders, dry_run):
             if dry_run:
                 print(f"Would move: {source.name} -> {destination}")
             else:
-                target_folder.mkdir(parents=True, exist_ok=True)
-                destination_folder(root, relative, queue)
                 with db:
                     db.execute("INSERT INTO organized_media VALUES (?, ?, ?, NULL)", (*key, str(destination)))
                 move_exclusive(source, destination)
@@ -209,8 +225,11 @@ def organize(db, queue, state, root, folders, dry_run):
         metadata.export_index(db, state)
     for subreddit, count in sorted(unmapped.items()):
         print(f"Unmapped r/{subreddit}: {count} file(s)")
+    for subreddit, count in sorted(skipped.items()):
+        print(f"Skipped r/{subreddit}: {count} file(s). {invalid[subreddit]}")
     action = "would move" if dry_run else "moved"
-    print(f"{moved} {action}, {sum(unmapped.values())} unmapped, {issues} issue(s).")
+    print(f"{moved} {action}, {sum(unmapped.values())} unmapped, "
+          f"{sum(skipped.values())} skipped invalid or unavailable destinations, {issues} issue(s).")
     return int(bool(issues))
 
 
@@ -225,7 +244,7 @@ def main():
         parser.error("The organizer requires macOS.")
     mapping, queue, state = (path.expanduser().absolute() for path in (args.mapping, args.queue, args.state))
     try:
-        root, folders = read_mapping(mapping)
+        root, folders, invalid = read_mapping(mapping)
         archive = state / "archive.sqlite3"
         if not archive.is_file():
             print("The downloader has not created a media archive yet.")
@@ -244,7 +263,7 @@ def main():
             else:
                 db = sqlite3.connect(archive)
             try:
-                return organize(db, queue, state, root, folders, args.dry_run)
+                return organize(db, queue, state, root, folders, invalid, args.dry_run)
             finally:
                 db.close()
     except (OSError, ValueError, sqlite3.Error) as error:

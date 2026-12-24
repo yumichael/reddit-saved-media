@@ -87,7 +87,10 @@ def filename_for(details, suffix, *, organized=False):
     post_id = f"id-{details['post_id']}"
     downloaded = details["downloaded_at"][:10]
     if organized:
-        fields = (downloaded, posted_field, subreddit_field, author_field, post_id, position, media)
+        if details["posted_at"]:
+            posted_at = datetime.fromisoformat(details["posted_at"]).astimezone(timezone.utc)
+            posted_field = f"posted-{posted_at:%Y-%m-%dT%H%M%SZ}"
+        fields = (downloaded, posted_field, post_id, subreddit_field, author_field, position, media)
     else:
         fields = (subreddit_field, author_field, posted_field, post_id, f"downloaded-{downloaded}", position, media)
     # The seven metadata fields are space-free. Everything after them is title.
