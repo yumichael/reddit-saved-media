@@ -45,12 +45,12 @@ def atomic_write(path, content, mode):
         replacement.unlink(missing_ok=True)
 
 
-def launch_agent(state, inbox, queue, path):
+def launch_agent(state, inbox, queue, mapping, path):
     with (ROOT / "launchd" / f"{LABEL}.plist").open("rb") as template:
         definition = plistlib.load(template)
     definition["ProgramArguments"] = [
         str(state / "bin/reddit-saved-schedule"),
-        "--state", str(state), "--inbox", str(inbox), "--queue", str(queue),
+        "--state", str(state), "--inbox", str(inbox), "--queue", str(queue), "--mapping", str(mapping),
     ]
     definition["EnvironmentVariables"] = {"PATH": path}
     definition["StandardOutPath"] = definition["StandardErrorPath"] = str(state / "run.log")
@@ -83,7 +83,7 @@ def install(state, inbox, queue, launchagents, load=True, mapping=None):
             except BlockingIOError as error:
                 raise OSError("A download run is active. Retry the installer after it exits.") from error
 
-        definition = launch_agent(state, inbox, queue, path)
+        definition = launch_agent(state, inbox, queue, mapping, path)
         with tempfile.NamedTemporaryFile(suffix=".plist") as test:
             test.write(definition)
             test.flush()
@@ -111,8 +111,8 @@ def main():
     parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the inbox's parent")
     parser.add_argument("--no-load", action="store_true", help="install files for loading later")
     args = parser.parse_args()
-    if sys.platform != "darwin" or sys.version_info < (3, 10):
-        parser.error("Installation requires macOS with Python 3.10 or newer.")
+    if sys.platform != "darwin" or sys.version_info < (3, 11):
+        parser.error("Installation requires macOS with Python 3.11 or newer.")
 
     os.umask(0o077)
     state, inbox, queue = (path.expanduser().absolute() for path in (args.state, args.inbox, args.queue))

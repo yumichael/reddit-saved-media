@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
-from reddit_saved_config import DEFAULT_QUEUE, DEFAULT_STATE
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
 
 LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
 GALLERY_DL = "gallery-dl"
@@ -228,6 +228,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="check source coverage without downloading")
     parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the queue parent")
     parser.add_argument("--batch-size", type=int, default=100, help="maximum source items attempted per run")
     parser.add_argument("--interval", type=float, default=3, help="seconds between source items")
     args = parser.parse_args()
@@ -258,6 +259,7 @@ def main():
     except OSError as error:
         note(f"Queue is unavailable: {error}")
         return 1
+    mapping = args.mapping or args.queue.parent / DEFAULT_MAPPING.name
     staging = args.state / "staging"
     staging.mkdir(parents=True, exist_ok=True)
     downloaded = 0
@@ -288,6 +290,7 @@ def main():
             if args.rename_queued:
                 renamed = metadata.rename_queued(db, args.queue, ready, FFMPEG)
                 metadata.export_index(db, args.state)
+                sync_mapping(mapping, db)
                 note(f"{renamed} queued files renamed; archive identifiers preserved")
                 return 0
             for post, index, urls in ready:
@@ -321,6 +324,11 @@ def main():
                     retry |= previous_attempts < 2
                     note(f"https://www.reddit.com/comments/{post['post_id']}/ item {index}: {error}")
             metadata.export_index(db, args.state)
+            if sync_mapping(mapping, db):
+                note("Updated organizer subreddit mapping")
+        except (OSError, ValueError) as error:
+            note(f"Could not finish download bookkeeping: {error}")
+            return 1
         finally:
             db.close()
     note(f"{downloaded} queued, {archived} archived, {failed} download errors, {exhausted} items out of retries")

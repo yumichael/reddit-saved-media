@@ -10,7 +10,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from reddit_saved_config import DEFAULT_INBOX, DEFAULT_QUEUE, DEFAULT_STATE
+from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -22,7 +22,7 @@ def log(message):
     print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}", flush=True)
 
 
-def process(inbox, state, queue):
+def process(inbox, state, queue, mapping):
     cutoff_file = state / "cutoff.txt"
     if not cutoff_file.is_file() or not (cutoff := cutoff_file.read_text(encoding="utf-8").strip()):
         return 0
@@ -45,7 +45,7 @@ def process(inbox, state, queue):
     selection = ["--all"] if backfill else ["--cutoff", cutoff]
     result = subprocess.run([
         TOOLS / "reddit-saved-download", *selection, "--state", state,
-        "--queue", queue, snapshot,
+        "--queue", queue, "--mapping", mapping, snapshot,
     ])
     if result.returncode not in (0, NEEDS_REVIEW):
         return result.returncode
@@ -88,6 +88,7 @@ def main():
     parser.add_argument("--inbox", type=Path, default=DEFAULT_INBOX)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the inbox parent")
     args = parser.parse_args()
     os.umask(0o077)
     args.state.mkdir(parents=True, exist_ok=True)
@@ -96,7 +97,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        return process(args.inbox, args.state, args.queue)
+        return process(args.inbox, args.state, args.queue, args.mapping or args.inbox.parent / DEFAULT_MAPPING.name)
 
 
 if __name__ == "__main__":

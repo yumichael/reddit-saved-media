@@ -4,7 +4,7 @@ Capture the Reddit Saved posts you scroll through in Chrome and queue their sour
 
 ## Install on macOS
 
-Use Python 3.10 or newer, gallery-dl, yt-dlp, and FFmpeg. Homebrew can install the media tools.
+Use Python 3.11 or newer, gallery-dl, yt-dlp, and FFmpeg. Homebrew can install the media tools.
 
 ```sh
 brew install gallery-dl yt-dlp ffmpeg
@@ -68,7 +68,7 @@ generative = "Art/Generative"
 fractals = ""
 ```
 
-Subreddit names are matched case-insensitively. Each destination must be an existing folder under the configured root. Blank, absent, invalid, or nonexistent destinations leave the corresponding files in the queue.
+After each download batch, the mapping lists subreddits with successfully downloaded media in case-insensitive alphabetical order. Existing destination assignments and the root are preserved, newly downloaded subreddits receive empty destinations, and subreddits without downloaded media are removed. Subreddit names are matched case-insensitively. Each destination must be an existing folder under the configured root. Blank, absent, invalid, or nonexistent destinations leave the corresponding files in the queue.
 
 Run these commands from the checkout when you want to organize the queue. The first previews the moves. The second moves files into existing mapped folders.
 
