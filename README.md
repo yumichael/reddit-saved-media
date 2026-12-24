@@ -45,6 +45,12 @@ To check a capture without downloading, run the downloader in dry-run mode.
 ./reddit-saved-download --dry-run --all "/path/to/reddit-saved-capture.html"
 ```
 
+## Repair sources from earlier captures
+
+The capture snippet collects original image and video sources from crossposts and mixed-media cards. When a card is incomplete, saving a capture also requests the corresponding post page in the signed-in browser at a paced interval. The source parser supports direct Imgur images and Reddit GIF video manifests. Newly recovered video items use video-only formats. Gallery and mixed-media items require a complete set of indexed sources.
+
+To repair earlier captures, replace your Chrome DevTools snippet with `reddit-saved-capture.js`, reload your Saved page, run the updated snippet, and click **Repair earlier capture**. Select the earlier HTML file. Save the resulting `reddit-repair-*.html` in the capture inbox. The scheduled downloader processes repair captures independently of the Saved cutoff and skips archived post IDs and items. Missing source information stays recorded in the archive and can be retried from a later capture. Successfully resolved sources are cached so a later incomplete capture can still use the recovered media. A repair capture can also be processed directly with `./reddit-saved-download --all /path/to/reddit-repair-....html`.
+
 ## Queue and filename format
 
 The default queue is `~/gdrive/Reddit Saved Media/Media Queue`. Organize files with the manual script or move them out in Finder. The archive keys each file by Reddit post ID and gallery item, so moving it out of the queue does not result in a new download.

@@ -46,36 +46,76 @@ def is_source(url, host, extension=None):
     )
 
 
+def image_source(url):
+    return any(is_source(url, host) for host in ("i.redd.it", "i.imgur.com")) and bool(
+        re.search(r"\.(?:jpe?g|png|gif|webp|avif)$", urlsplit(url).path, re.I)
+    )
+
+
+def video_source(url):
+    return is_source(url, "v.redd.it", ".mpd") or is_source(url, "v.redd.it", ".m3u8")
+
+
+def video_manifests(url):
+    if is_source(url, "v.redd.it") and re.fullmatch(r"/[A-Za-z0-9]+/?", urlsplit(url).path):
+        base = url.rstrip("/")
+        return [f"{base}/DASHPlaylist.mpd", f"{base}/HLSPlaylist.m3u8"]
+    return [url] if video_source(url) else []
+
+
 def media_for(post):
     kind = post["kind"]
     source = post["content_url"]
-    if kind in {"image", "gif", "link", "crosspost"} and is_source(source, "i.redd.it"):
+    indexed = {}
+    for item in post["sources"]:
+        url = item["url"]
+        if (item["kind"] == "image" and image_source(url)) or (item["kind"] in {"dash", "hls"} and video_source(url)):
+            indexed.setdefault(item["index"], []).append(url)
+    if kind == "gallery" or (post["gallery_size"] and kind in {"crosspost", "multi_media"}):
+        expected = set(range(1, post["gallery_size"] + 1))
+        if not expected or indexed.keys() != expected:
+            raise ValueError(f"gallery or mixed-media post has {len(indexed)} source items for {len(expected) or 'an unknown number of'} positions")
+        return [(index, validate_sources(indexed[index])) for index in sorted(expected)]
+    if kind in {"image", "gif", "link", "crosspost"} and image_source(source):
         return [(0, [source])]
-    if kind == "gallery":
-        indexed = {
-            item["index"]: item["url"]
-            for item in post["sources"]
-            if item["kind"] == "image" and is_source(item["url"], "i.redd.it")
-        }
-        expected = range(1, post["gallery_size"] + 1)
-        if not expected or indexed.keys() != set(expected):
-            raise ValueError(
-                f"gallery has {len(indexed)} source links for {len(expected) or 'an unknown number of'} slides"
-            )
-        return [(index, [indexed[index]]) for index in expected]
-    if kind == "video":
-        manifests = [
-            item["url"]
-            for item in post["sources"]
-            if (item["kind"] == "dash" and is_source(item["url"], "v.redd.it", ".mpd"))
-            or (item["kind"] == "hls" and is_source(item["url"], "v.redd.it", ".m3u8"))
-        ]
-        if not manifests:
-            raise ValueError("source video manifest is absent")
-        return [(0, list(dict.fromkeys(manifests)))]
-    if kind in {"image", "gif", "crosspost", "multi_media"}:
+    if kind in {"video", "gif", "crosspost", "multi_media"}:
+        sources = indexed.get(0, []) or video_manifests(source)
+        if sources:
+            return [(0, validate_sources(sources))]
+    if kind in {"image", "gif", "video", "crosspost", "multi_media"}:
         raise ValueError("direct source is absent")
     return []
+
+
+def validate_sources(sources):
+    sources = list(dict.fromkeys(sources))
+    if all(video_source(url) for url in sources) or len(sources) == 1 and image_source(sources[0]):
+        return sources
+    raise ValueError("conflicting source links for a media item")
+
+
+def resolve_crosspost(post, by_id, visited=frozenset()):
+    if post["kind"] != "crosspost" or post["post_id"] in visited:
+        return post
+    try:
+        if media_for(post):
+            return post
+    except ValueError:
+        pass
+    url = urlsplit(post["content_url"])
+    if url.hostname not in {None, "www.reddit.com", "reddit.com"}:
+        return post
+    match = re.search(r"/(?:comments|gallery)/([a-z0-9]+)(?:/|$)", url.path, re.I)
+    original = by_id.get(match[1].lower()) if match else None
+    if original:
+        original = resolve_crosspost(original, by_id, visited | {post["post_id"]})
+        try:
+            items = media_for(original)
+        except ValueError:
+            return post
+        if items:
+            return post | {"content_url": original["content_url"], "sources": original["sources"], "gallery_size": original["gallery_size"]}
+    return post
 
 
 def set_up_archive(state):
@@ -89,6 +129,8 @@ def set_up_archive(state):
         "CREATE TABLE IF NOT EXISTS failures "
         "(post_id TEXT, item INTEGER, attempts INTEGER NOT NULL, PRIMARY KEY (post_id, item))"
     )
+    db.execute("CREATE TABLE IF NOT EXISTS unresolved_posts (post_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS resolved_sources (post_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
     metadata.create_tables(db)
     return db
 
@@ -137,7 +179,12 @@ def download_video(sources, work, picture_only):
     options.extend(["--ffmpeg-location", str(FFMPEG)])
     formats = []
     for number, source in enumerate(sources):
-        info = json.loads(run_tool([*options, "-J", "--", source], 90))
+        try:
+            info = json.loads(run_tool([*options, "-J", "--", source], 90))
+        except RateLimited:
+            raise
+        except (ValueError, subprocess.TimeoutExpired):
+            continue
         for format_info in info.get("formats", []):
             format_info["format_id"] = f"{number}-{format_info['format_id']}"
             formats.append(format_info)
@@ -168,8 +215,16 @@ def download_video(sources, work, picture_only):
 def download_item(post, index, sources, db, staging, queue, picture_only):
     with tempfile.TemporaryDirectory(prefix=".work-", dir=staging) as folder:
         work = Path(folder)
-        if post["kind"] == "video":
-            download_video(sources, work, picture_only)
+        if video_source(sources[0]):
+            if post["kind"] != "video":
+                # Recovered HLS links can advertise only SD formats. Compare
+                # the corresponding source DASH manifest before selecting video.
+                dash_sources = [
+                    f"https://v.redd.it{urlsplit(source).path.rsplit('/', 1)[0]}/DASHPlaylist.mpd"
+                    for source in sources if urlsplit(source).path.endswith("/HLSPlaylist.m3u8")
+                ]
+                sources = list(dict.fromkeys([*sources, *dash_sources]))
+            download_video(sources, work, picture_only or post["kind"] != "video")
         else:
             run_tool(
                 [
@@ -209,6 +264,30 @@ def read_media_plan(paths, cutoff=None):
     return [json.loads(line) for line in result.stdout.split("\n") if line]
 
 
+def plan_items(posts, complete_capture, known_sources=None):
+    known_sources = known_sources or {}
+    by_id = known_sources | {post["post_id"]: post for post in complete_capture}
+    ready = []
+    unresolved = {}
+    for post in posts:
+        post = resolve_crosspost(post, by_id)
+        try:
+            items = media_for(post)
+        except ValueError as error:
+            cached = known_sources.get(post["post_id"])
+            if cached:
+                post = post | {field: cached[field] for field in ("kind", "content_url", "sources", "gallery_size")}
+                items = media_for(post)
+            else:
+                unresolved[post["post_id"]] = str(error)
+                note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
+                continue
+        ready.extend((post, index, urls) for index, urls in items)
+    ready.sort(key=lambda item: video_source(item[2][0]))
+    note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata")
+    return ready, unresolved
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("html", type=Path, nargs="+")
@@ -237,20 +316,12 @@ def main():
 
     try:
         posts = read_media_plan(args.html, args.cutoff)
+        complete_capture = read_media_plan(args.html) if args.cutoff else posts
         supplemental = read_media_plan(args.metadata_html) if args.metadata_html else []
     except subprocess.CalledProcessError as error:
         return error.returncode
-    ready = []
-    unresolved = 0
-    for post in posts:
-        try:
-            ready.extend((post, index, urls) for index, urls in media_for(post))
-        except ValueError as error:
-            unresolved += 1
-            note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
-    ready.sort(key=lambda item: item[0]["kind"] == "video")
-    note(f"{len(ready)} source items ready, {unresolved} posts with missing source metadata")
     if args.dry_run:
+        ready, unresolved = plan_items(posts, complete_capture)
         return int(bool(unresolved))
 
     os.umask(0o077)
@@ -286,6 +357,19 @@ def main():
             metadata.publish_renames(db, args.queue)
             metadata.remember_posts(db, supplemental)
             metadata.remember_posts(db, posts)
+            if not args.rename_queued:
+                previous = {post_id for post_id, in db.execute("SELECT post_id FROM unresolved_posts")}
+                selected = {post["post_id"] for post in posts}
+                posts += [post for post in complete_capture if post["post_id"] in previous - selected]
+            known_sources = {post_id: json.loads(details) for post_id, details in db.execute("SELECT post_id, details FROM resolved_sources")}
+            ready, unresolved = plan_items(posts, complete_capture, known_sources)
+            resolved = {post["post_id"]: post for post, _, _ in ready}
+            with db:
+                db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())
+                db.executemany("INSERT OR REPLACE INTO resolved_sources VALUES (?, ?)", (
+                    (post_id, json.dumps(post, ensure_ascii=False)) for post_id, post in resolved.items()
+                    if post_id not in known_sources or post != known_sources[post_id]
+                ))
             ready = [(metadata.add_post_metadata(db, post), index, urls) for post, index, urls in ready]
             if args.rename_queued:
                 renamed = metadata.rename_queued(db, args.queue, ready, FFMPEG)
@@ -323,6 +407,15 @@ def main():
                         db.execute("INSERT OR REPLACE INTO failures VALUES (?, ?, ?)", (*key, previous_attempts + 1))
                     retry |= previous_attempts < 2
                     note(f"https://www.reddit.com/comments/{post['post_id']}/ item {index}: {error}")
+            completed = {(post_id, item) for post_id, item in db.execute("SELECT post_id, item FROM media WHERE pending=0")}
+            required = {}
+            for post, item, _ in ready:
+                required.setdefault(post["post_id"], set()).add(item)
+            with db:
+                db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
+                    (post_id,) for post_id, items in required.items()
+                    if all((post_id, item) in completed for item in items)
+                ))
             metadata.export_index(db, args.state)
             if sync_mapping(mapping, db):
                 note("Updated organizer subreddit mapping")

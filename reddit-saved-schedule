@@ -23,6 +23,24 @@ def log(message):
 
 
 def process(inbox, state, queue, mapping):
+    # Repair captures contain explicitly selected posts and never advance the Saved cutoff.
+    for repair in sorted(inbox.glob("reddit-repair-*.html")):
+        result = subprocess.run([
+            TOOLS / "reddit-saved-download", "--all", "--state", state,
+            "--queue", queue, "--mapping", mapping, repair,
+        ])
+        if result.returncode not in (0, NEEDS_REVIEW):
+            return result.returncode
+        processed = state / "processed"
+        processed.mkdir(exist_ok=True)
+        destination = processed / repair.name
+        if destination.exists():
+            log(f"Processed repair filename already exists: {repair.name}")
+            return 1
+        repair.rename(destination)
+        log(f"Processed repair capture {repair.name}.")
+        # Limit each scheduled invocation to one download batch.
+        return 0
     cutoff_file = state / "cutoff.txt"
     if not cutoff_file.is_file() or not (cutoff := cutoff_file.read_text(encoding="utf-8").strip()):
         return 0
