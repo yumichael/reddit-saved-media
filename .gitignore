@@ -5,6 +5,10 @@ __pycache__/
 /.venv/
 /Reddit Saved Captures/
 /Reddit Media Queue/
+/Reddit Saved Media/
+/Captures/
+/Media Queue/
+/organize.toml
 reddit-saved-*.html
 *_files/
 *.sqlite*

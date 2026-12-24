@@ -18,13 +18,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
+from reddit_saved_config import DEFAULT_QUEUE, DEFAULT_STATE
 
 LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
 GALLERY_DL = "gallery-dl"
 YT_DLP = "yt-dlp"
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
-DEFAULT_QUEUE = Path.home() / "gdrive" / "Reddit Media Queue"
-DEFAULT_STATE = Path.home() / "Library/Application Support/Reddit Saved Media"
 PENDING = 75
 NEEDS_REVIEW = 3
 

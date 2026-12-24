@@ -10,11 +10,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from reddit_saved_config import DEFAULT_INBOX, DEFAULT_QUEUE, DEFAULT_STATE
+
 
 TOOLS = Path(__file__).resolve().parent
-DEFAULT_STATE = Path.home() / "Library/Application Support/Reddit Saved Media"
-DEFAULT_INBOX = Path.home() / "gdrive" / "Reddit Saved Captures"
-DEFAULT_QUEUE = Path.home() / "gdrive" / "Reddit Media Queue"
 BACKFILL = "all-captured-posts"
 NEEDS_REVIEW = 3
 

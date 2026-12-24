@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Move published queue files using a personal subreddit-to-folder mapping."""
+
+import argparse
+from collections import Counter
+import ctypes
+from datetime import datetime, timezone
+import errno
+import fcntl
+import filecmp
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE
+import reddit_saved_metadata as metadata
+
+
+def read_mapping(path):
+    try:
+        import tomllib
+    except ImportError as error:
+        raise ValueError("The organizer requires Python 3.11 or newer for TOML.") from error
+
+    with path.open("rb") as file:
+        config = tomllib.load(file)
+    root_value = config.get("root", "")
+    if not isinstance(root_value, str):
+        raise ValueError("root must be a folder path string.")
+    root = Path(root_value).expanduser() if root_value.strip() else None
+    if root and not root.is_absolute():
+        raise ValueError("root must be an absolute path or begin with ~/.")
+
+    entries = config.get("subreddits", {})
+    if not isinstance(entries, dict):
+        raise ValueError("subreddits must be a TOML table.")
+    folders = {}
+    for name, value in entries.items():
+        key = name.casefold()
+        if key in folders:
+            raise ValueError(f"Duplicate subreddit mapping: {name}")
+        if not isinstance(value, str):
+            raise ValueError(f"Destination for {name} must be a folder path string.")
+        folder = Path(value) if value.strip() else None
+        if folder and (folder.is_absolute() or ".." in folder.parts):
+            raise ValueError(f"Destination for {name} must be relative to root without '..'.")
+        folders[key] = folder
+    if any(folders.values()) and root is None:
+        raise ValueError("Set root in organize.toml before assigning destinations.")
+    return root, folders
+
+
+def destination_folder(root, relative, queue):
+    directory = root / relative
+    resolved = directory.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(f"Destination escapes the configured root: {directory}")
+    if resolved.is_relative_to(queue.resolve()):
+        raise ValueError(f"Destination is inside the media queue: {directory}")
+    return directory
+
+
+def exists(path):
+    return path.exists() or path.is_symlink()
+
+
+def rename_exclusive(source, destination):
+    # macOS supports an atomic, no-overwrite rename with RENAME_EXCL.
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(source), os.fsencode(destination), 4) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+def move_exclusive(source, destination):
+    try:
+        rename_exclusive(source, destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # Across volumes, publish the completed copy before removing the source.
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".reddit-move-", delete=False) as file:
+            staging = Path(file.name)
+        try:
+            shutil.copy2(source, staging)
+            rename_exclusive(staging, destination)
+            source.unlink()
+        finally:
+            staging.unlink(missing_ok=True)
+
+
+def finish_move(db, key):
+    with db:
+        db.execute(
+            "UPDATE organized_media SET organized_at = ? WHERE post_id = ? AND item = ?",
+            (datetime.now(timezone.utc).isoformat(), *key),
+        )
+
+
+def recover_moves(db, queue, dry_run):
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'organized_media'"
+    ).fetchone():
+        return set(), 0
+
+    completed = set()
+    issues = 0
+    for post_id, item, filename, name, organized_at in db.execute(
+        "SELECT m.post_id, m.item, m.filename, o.destination, o.organized_at "
+        "FROM media m JOIN organized_media o USING (post_id, item)"
+    ).fetchall():
+        key = post_id, item
+        if organized_at:
+            completed.add(key)
+            continue
+        source, destination = queue / filename, Path(name)
+        if dry_run:
+            print(f"Pending move: {source.name} -> {destination}")
+            completed.add(key)
+            continue
+        try:
+            if exists(destination):
+                if not destination.is_file() or destination.is_symlink():
+                    raise FileExistsError(f"Destination already exists: {destination}")
+                if exists(source):
+                    if source.is_symlink() or not source.is_file() or not filecmp.cmp(source, destination, shallow=False):
+                        raise FileExistsError(f"Source and destination both exist: {destination}")
+                    source.unlink()
+                finish_move(db, key)
+                completed.add(key)
+                print(f"Recovered move: {destination}")
+            else:
+                # The move had not published a destination. Use the current mapping next.
+                with db:
+                    db.execute("DELETE FROM organized_media WHERE post_id = ? AND item = ?", key)
+        except OSError as error:
+            completed.add(key)
+            issues += 1
+            print(f"Could not reconcile {source.name}: {error}", file=sys.stderr)
+    return completed, issues
+
+
+def organize(db, queue, state, root, folders, dry_run):
+    if not dry_run:
+        metadata.create_tables(db)
+        metadata.publish_renames(db, queue)
+    completed, issues = recover_moves(db, queue, dry_run)
+    archived = {
+        filename: (post_id, item, details)
+        for post_id, item, filename, details in db.execute(
+            "SELECT m.post_id, m.item, m.filename, d.details "
+            "FROM media m LEFT JOIN media_metadata d USING (post_id, item) "
+            "WHERE m.pending = 0"
+        )
+    }
+    unmapped = Counter()
+    moved = 0
+    for source in sorted(queue.iterdir()):
+        if source.name.startswith(".") or not source.is_file():
+            continue
+        if source.name not in archived or source.is_symlink():
+            issues += 1
+            print(f"Untracked file left in queue: {source.name}", file=sys.stderr)
+            continue
+        post_id, item, stored_details = archived[source.name]
+        key = post_id, item
+        if key in completed:
+            continue
+        if not stored_details:
+            issues += 1
+            print(f"Missing archive metadata: {source.name}", file=sys.stderr)
+            continue
+
+        try:
+            details = json.loads(stored_details)
+            subreddit = details["subreddit"].casefold()
+            relative = folders.get(subreddit)
+            if relative is None:
+                unmapped[subreddit] += 1
+                continue
+            target_folder = destination_folder(root, relative, queue)
+            filename = metadata.filename_for(details, source.suffix.lower(), organized=True)
+            destination = target_folder / filename
+            if exists(destination):
+                raise FileExistsError(f"Destination already exists: {destination}")
+
+            if dry_run:
+                print(f"Would move: {source.name} -> {destination}")
+            else:
+                target_folder.mkdir(parents=True, exist_ok=True)
+                destination_folder(root, relative, queue)
+                with db:
+                    db.execute("INSERT INTO organized_media VALUES (?, ?, ?, NULL)", (*key, str(destination)))
+                move_exclusive(source, destination)
+                finish_move(db, key)
+                print(f"Moved: {destination}")
+            moved += 1
+        except (OSError, ValueError, KeyError) as error:
+            issues += 1
+            print(f"Could not move {source.name}: {error}", file=sys.stderr)
+
+    if not dry_run:
+        metadata.export_index(db, state)
+    for subreddit, count in sorted(unmapped.items()):
+        print(f"Unmapped r/{subreddit}: {count} file(s)")
+    action = "would move" if dry_run else "moved"
+    print(f"{moved} {action}, {sum(unmapped.values())} unmapped, {issues} issue(s).")
+    return int(bool(issues))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="preview moves without modifying files or the archive")
+    parser.add_argument("--mapping", type=Path, default=DEFAULT_MAPPING)
+    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("The organizer requires macOS.")
+    mapping, queue, state = (path.expanduser().absolute() for path in (args.mapping, args.queue, args.state))
+    try:
+        root, folders = read_mapping(mapping)
+        archive = state / "archive.sqlite3"
+        if not archive.is_file():
+            print("The downloader has not created a media archive yet.")
+            return 0
+        os.umask(0o077)
+        if not queue.is_dir():
+            raise ValueError(f"Media queue is unavailable: {queue}")
+        with (state / "run.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("A downloader or organizer run is active. Retry after it exits.", file=sys.stderr)
+                return 75
+            if args.dry_run:
+                db = sqlite3.connect(f"{archive.as_uri()}?mode=ro", uri=True)
+            else:
+                db = sqlite3.connect(archive)
+            try:
+                return organize(db, queue, state, root, folders, args.dry_run)
+            finally:
+                db.close()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        parser.exit(1, f"Organizer error: {error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

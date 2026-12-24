@@ -63,7 +63,7 @@ def describe_file(post, index, sources, path, ffmpeg, downloaded_at):
     }
 
 
-def filename_for(details, suffix):
+def filename_for(details, suffix, *, organized=False):
     subreddit = re.sub(r"[^A-Za-z0-9_]", "_", details["subreddit"])[:32] or "reddit"
     author = details["author"] or "[unknown]"
     if author not in {"[unknown]", "[deleted]"}:
@@ -82,11 +82,14 @@ def filename_for(details, suffix):
         audio = details.get("has_audio")
         media += f"-{f'{duration}ms' if duration is not None else 'durationunknown'}"
         media += f"-audio{int(audio) if audio is not None else 'unknown'}"
-    fields = (
-        f"r_{subreddit}", f"u_{author}",
-        f"posted-{(details['posted_at'] or 'unknown')[:10]}",
-        f"id-{details['post_id']}", f"downloaded-{details['downloaded_at'][:10]}", position, media,
-    )
+    subreddit_field, author_field = f"r_{subreddit}", f"u_{author}"
+    posted_field = f"posted-{(details['posted_at'] or 'unknown')[:10]}"
+    post_id = f"id-{details['post_id']}"
+    downloaded = details["downloaded_at"][:10]
+    if organized:
+        fields = (downloaded, posted_field, subreddit_field, author_field, post_id, position, media)
+    else:
+        fields = (subreddit_field, author_field, posted_field, post_id, f"downloaded-{downloaded}", position, media)
     # The seven metadata fields are space-free. Everything after them is title.
     prefix = " ".join(fields) + " "
     room = max(0, 255 - len((prefix + suffix).encode("utf-8")))
@@ -105,6 +108,10 @@ def create_tables(db):
         );
         CREATE TABLE IF NOT EXISTS queue_renames (
             post_id TEXT, item INTEGER, destination TEXT NOT NULL, PRIMARY KEY (post_id, item)
+        );
+        CREATE TABLE IF NOT EXISTS organized_media (
+            post_id TEXT, item INTEGER, destination TEXT NOT NULL, organized_at TEXT,
+            PRIMARY KEY (post_id, item)
         );
         """
     )
@@ -188,13 +195,17 @@ def export_index(db, state):
     with tempfile.NamedTemporaryFile(mode="w", dir=state, encoding="utf-8", delete=False) as output:
         pending = Path(output.name)
         try:
-            for post_id, item, filename, details in db.execute(
-                "SELECT m.post_id, m.item, m.filename, d.details "
+            for post_id, item, filename, details, destination, organized_at in db.execute(
+                "SELECT m.post_id, m.item, m.filename, d.details, o.destination, o.organized_at "
                 "FROM media m LEFT JOIN media_metadata d USING (post_id, item) "
+                "LEFT JOIN organized_media o USING (post_id, item) "
                 "WHERE m.pending = 0 ORDER BY m.post_id, m.item"
             ):
                 record = json.loads(details) if details else {"post_id": post_id, "item": item}
-                print(json.dumps(record | {"filename": filename}, ensure_ascii=False), file=output)
+                record["filename"] = filename
+                if organized_at:
+                    record.update(organized_path=destination, organized_at=organized_at)
+                print(json.dumps(record, ensure_ascii=False), file=output)
             output.flush()
             pending.replace(state / "media-metadata.jsonl")
         finally:
