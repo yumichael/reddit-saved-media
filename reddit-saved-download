@@ -19,11 +19,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
+from reddit_saved_capture import CaptureError, create_coverage_tables, load_captures
 from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_fs import atomic_write
 from reddit_saved_metadata import PublishError, publish_pending
 
-LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
 GALLERY_DL = "gallery-dl"
 YT_DLP = "yt-dlp"
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -69,21 +69,36 @@ def video_manifests(url):
     return [url] if video_source(url) else []
 
 
+def has_media_evidence(post):
+    return bool(
+        post["sources"]
+        or post["gallery_size"]
+        or image_source(post["content_url"])
+        or video_manifests(post["content_url"])
+    )
+
+
 def confirmed_empty(post):
     return (
         post.get("no_media", False)
         and post["kind"] in {"multi_media", "crosspost", "text", "gallery", "video", "gif"}
-        and not post["sources"]
-        and not post["gallery_size"]
-        and not image_source(post["content_url"])
-        and not video_manifests(post["content_url"])
+        and not has_media_evidence(post)
+    )
+
+
+def confirmed_external_link(post):
+    return (
+        post["kind"] == "crosspost"
+        and post.get("resolved_kind") == "link"
+        and bool(post["content_url"])
+        and not has_media_evidence(post)
     )
 
 
 def media_for(post):
     kind = post["kind"]
     source = post["content_url"]
-    if confirmed_empty(post):
+    if confirmed_empty(post) or confirmed_external_link(post):
         return []
     indexed = {}
     for item in post["sources"]:
@@ -140,6 +155,25 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
                 "gallery_size": original["gallery_size"],
                 "resolved_kind": resolved_kind,
             }
+        if confirmed_empty(original) and not has_media_evidence(post):
+            return post | {
+                "content_url": original["content_url"],
+                "sources": [],
+                "gallery_size": 0,
+                "no_media": True,
+                "resolved_kind": original.get("resolved_kind") or original["kind"],
+            }
+        if (
+            (original["kind"] == "link" or confirmed_external_link(original))
+            and original["content_url"]
+            and not has_media_evidence(post)
+        ):
+            return post | {
+                "content_url": original["content_url"],
+                "sources": [],
+                "gallery_size": 0,
+                "resolved_kind": "link",
+            }
     return post
 
 
@@ -156,6 +190,7 @@ def set_up_archive(state):
     )
     db.execute("CREATE TABLE IF NOT EXISTS unresolved_posts (post_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS resolved_sources (post_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
+    create_coverage_tables(db)
     metadata.create_tables(db)
     return db
 
@@ -288,18 +323,10 @@ def _is_imgur_removed_placeholder(source_url, path, details):
     return hashlib.sha256(path.read_bytes()).hexdigest() in IMGUR_REMOVED_SHA256S
 
 
-def read_media_plan(paths, cutoff=None):
-    command = [str(LINKS), "--media-plan"]
-    if cutoff:
-        command.extend(["--cutoff", cutoff])
-    result = subprocess.run([*command, "--", *map(str, paths)], stdout=subprocess.PIPE, text=True, check=True)
-    return [json.loads(line) for line in result.stdout.split("\n") if line]
-
-
-def plan_items(posts, complete_capture, known_sources=None):
+def plan_items(posts, known_sources=None):
     known_sources = known_sources or {}
     by_id = dict(known_sources)
-    for post in complete_capture:
+    for post in posts:
         post_id = post["post_id"]
         if post_id not in by_id:
             by_id[post_id] = post
@@ -320,7 +347,7 @@ def plan_items(posts, complete_capture, known_sources=None):
             items = media_for(post)
         except ValueError as error:
             cached = known_sources.get(post["post_id"])
-            if cached and not (confirmed_empty(cached) and (post["sources"] or post["gallery_size"])):
+            if cached and not ((confirmed_empty(cached) or confirmed_external_link(cached)) and has_media_evidence(post)):
                 post = post | {
                     field: cached[field]
                     for field in ("kind", "content_url", "sources", "gallery_size")
@@ -332,9 +359,9 @@ def plan_items(posts, complete_capture, known_sources=None):
                 unresolved[post["post_id"]] = str(error)
                 note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
                 continue
-        if items or confirmed_empty(post):
+        if items or confirmed_empty(post) or confirmed_external_link(post):
             resolved[post["post_id"]] = post
-        elif post["kind"] == "link" and post["content_url"]:
+        if not items and (post["kind"] == "link" or confirmed_external_link(post)) and post["content_url"]:
             skipped_links += 1
         ready.extend((post, index, urls) for index, urls in items)
     extra = f", {skipped_links} external link post(s) skipped" if skipped_links else ""
@@ -359,19 +386,16 @@ def read_backoff(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("html", type=Path, nargs="+")
-    selection = parser.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--cutoff", help="stop before this post ID or permalink")
-    selection.add_argument("--all", action="store_true", help="process every post in the supplied files")
-    selection.add_argument(
+    parser.add_argument("capture", type=Path, nargs="+", help="Capture Contract v1 JSON file(s)")
+    parser.add_argument(
         "--rename-queued", action="store_true", help="update names and metadata for files in the queue"
     )
     parser.add_argument(
-        "--metadata-html",
+        "--metadata-capture",
         type=Path,
         action="append",
         default=[],
-        help="supplement post dates and authors from local HTML",
+        help="supplement post dates and authors from additional capture JSON files",
     )
     parser.add_argument("--dry-run", action="store_true", help="check source coverage without downloading")
     parser.add_argument("--queue", type=Path, help="media queue folder; defaults to installed or standard queue")
@@ -379,18 +403,19 @@ def main():
     parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed mapping or the queue parent")
     parser.add_argument("--batch-size", type=int, default=100, help="maximum source items attempted per run")
     parser.add_argument("--interval", type=float, default=3, help="seconds between source items")
+    parser.add_argument("--summary-json", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.batch_size < 1 or args.interval < 0:
         parser.error("batch size must be positive and interval must be nonnegative")
 
     try:
-        posts = read_media_plan(args.html, args.cutoff)
-        complete_capture = read_media_plan(args.html) if args.cutoff else posts
-        supplemental = read_media_plan(args.metadata_html) if args.metadata_html else []
-    except subprocess.CalledProcessError as error:
-        return error.returncode
+        _, posts = load_captures(args.capture)
+        _, supplemental = load_captures(args.metadata_capture) if args.metadata_capture else ([], [])
+    except CaptureError as error:
+        note(f"Invalid capture: {error}")
+        return 1
     if args.dry_run:
-        ready, unresolved, _ = plan_items(posts, complete_capture)
+        ready, unresolved, _ = plan_items(posts)
         return int(bool(unresolved))
 
     try:
@@ -440,16 +465,13 @@ def main():
             metadata.publish_renames(db, queue)
             metadata.remember_posts(db, supplemental)
             metadata.remember_posts(db, posts)
-            if not args.rename_queued:
-                previous = {post_id for post_id, in db.execute("SELECT post_id FROM unresolved_posts")}
-                selected = {post["post_id"] for post in posts}
-                posts += [post for post in complete_capture if post["post_id"] in previous - selected]
             known_sources = {post_id: json.loads(details) for post_id, details in db.execute("SELECT post_id, details FROM resolved_sources")}
-            ready, unresolved, resolved = plan_items(posts, complete_capture, known_sources)
+            ready, unresolved, resolved = plan_items(posts, known_sources)
             with db:
                 db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())
                 db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
-                    (post_id,) for post_id, post in resolved.items() if confirmed_empty(post)
+                    (post_id,) for post_id, post in resolved.items()
+                    if confirmed_empty(post) or confirmed_external_link(post)
                 ))
                 db.executemany("INSERT OR REPLACE INTO resolved_sources VALUES (?, ?)", (
                     (post_id, json.dumps(post, ensure_ascii=False)) for post_id, post in resolved.items()
@@ -521,6 +543,8 @@ def main():
             return 1
         finally:
             db.close()
+    if args.summary_json is not None:
+        atomic_write(args.summary_json, json.dumps({"attempts": attempts}) + "\n", 0o600)
     note(f"{downloaded} queued, {archived} archived, {failed} download errors, {exhausted} items out of retries")
     if publish_failed:
         return 1

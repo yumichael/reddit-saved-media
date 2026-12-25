@@ -1,25 +1,35 @@
 """Tests for reddit-saved-download planning, archiving, retries, and backoff."""
 
-import json
+import hashlib
 import sqlite3
 import subprocess
 import time
 
 import pytest
 
-from tests.helpers import REPO_ROOT, load_script, make_capture_html, make_post_html
+import reddit_saved_config as config
+from tests.helpers import REPO_ROOT, load_script, make_capture_json, make_post_data
 
 
 DOWNLOAD_SCRIPT = REPO_ROOT / "reddit-saved-download"
 dl_mod = load_script("reddit-saved-download")
 
 
-def _post(post_id, *, kind="image", content_url="", sources=None, gallery_size=0, no_media=False):
+def _post(
+    post_id,
+    *,
+    kind="image",
+    content_url="",
+    sources=None,
+    gallery_size=0,
+    no_media=False,
+    resolved_kind="",
+):
     return {
         "post_id": post_id,
         "subreddit": "origami",
         "title": f"Title {post_id}",
-        "feed_index": 1,
+        "feed_index": 0,
         "kind": kind,
         "content_url": content_url,
         "gallery_size": gallery_size,
@@ -29,6 +39,7 @@ def _post(post_id, *, kind="image", content_url="", sources=None, gallery_size=0
         "permalink": f"https://www.reddit.com/comments/{post_id}/",
         "sources": sources or [],
         "no_media": no_media,
+        "resolved_kind": resolved_kind,
     }
 
 
@@ -57,6 +68,20 @@ def test_media_for_supported_kinds():
     for removed_kind in ("gallery", "video", "gif"):
         assert dl_mod.media_for(_post(f"rem_{removed_kind}", kind=removed_kind, no_media=True)) == []
 
+    # Crosspost resolved to an external non-media link returns empty only when no media was captured.
+    xp_link = _post("xl1", kind="crosspost", resolved_kind="link", content_url="https://example.com/article")
+    assert dl_mod.media_for(xp_link) == []
+    xp_link_with_media = _post(
+        "xl2",
+        kind="crosspost",
+        resolved_kind="link",
+        content_url="https://example.com/article",
+        gallery_size=2,
+        sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}],
+    )
+    with pytest.raises(ValueError, match="gallery or mixed-media"):
+        dl_mod.media_for(xp_link_with_media)
+
     incomplete_gal = _post("g2", kind="gallery", gallery_size=2, sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}])
     with pytest.raises(ValueError, match="gallery or mixed-media"):
         dl_mod.media_for(incomplete_gal)
@@ -69,19 +94,51 @@ def test_resolve_crosspost_from_capture():
     assert resolved["content_url"] == "https://i.redd.it/orig1.jpg"
     assert dl_mod.media_for(resolved) == [(0, ["https://i.redd.it/orig1.jpg"])]
 
+    # Crosspost pointing to an external-link original in the same capture resolves to link and clears cleanly.
+    orig_link = _post("orig2", kind="link", content_url="https://example.com/story")
+    xp_link = _post("xp2", kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/orig2/story/")
+    ready, unresolved, resolved_map = dl_mod.plan_items([xp_link, orig_link])
+    assert ready == []
+    assert unresolved == {}
+    assert resolved_map["xp2"]["resolved_kind"] == "link"
+    assert resolved_map["xp2"]["content_url"] == "https://example.com/story"
+
+    # Positive media evidence on a crosspost is never overwritten by empty/external-link originals or caches.
+    orig_empty = _post("orig3", kind="text", no_media=True)
+    xp_partial_link = _post(
+        "xp3",
+        kind="crosspost",
+        content_url="https://www.reddit.com/r/origami/comments/orig2/story/",
+        gallery_size=2,
+        sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}],
+    )
+    xp_partial_empty = _post(
+        "xp4",
+        kind="crosspost",
+        content_url="https://www.reddit.com/r/origami/comments/orig3/empty/",
+        gallery_size=2,
+        sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}],
+    )
+    cached_link = {
+        "xp3": _post("xp3", kind="crosspost", resolved_kind="link", content_url="https://example.com/story"),
+    }
+    _, unresolved2, resolved2 = dl_mod.plan_items([xp_partial_link, xp_partial_empty, orig_link, orig_empty], cached_link)
+    assert set(unresolved2) == {"xp3", "xp4"}
+    assert "xp3" not in resolved2 and "xp4" not in resolved2
+
 
 def test_end_to_end_download_deduplication_and_mapping_sync(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     capture.write_text(
-        make_capture_html([
-            make_post_html("p2", feed_index=1, subreddit="generative", post_type="video"),
-            make_post_html("p1", feed_index=2, subreddit="origami", post_type="image"),
+        make_capture_json([
+            make_post_data("p2", feed_index=0, subreddit="generative", kind="video"),
+            make_post_data("p1", feed_index=1, subreddit="origami", kind="image"),
         ]),
         encoding="utf-8",
     )
 
     cmd = [
-        DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+        DOWNLOAD_SCRIPT, "--interval", "0",
         "--state", workspace["state"],
         "--queue", workspace["queue"],
         "--mapping", workspace["mapping"],
@@ -110,16 +167,16 @@ def test_end_to_end_download_deduplication_and_mapping_sync(workspace, stub_tool
 
 
 def test_batch_size_returns_pending_and_resumes(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     capture.write_text(
-        make_capture_html([
-            make_post_html("p2", feed_index=1),
-            make_post_html("p1", feed_index=2),
+        make_capture_json([
+            make_post_data("p2", feed_index=0),
+            make_post_data("p1", feed_index=1),
         ]),
         encoding="utf-8",
     )
     cmd = [
-        DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--batch-size", "1",
+        DOWNLOAD_SCRIPT, "--interval", "0", "--batch-size", "1",
         "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
         capture,
     ]
@@ -135,10 +192,10 @@ def test_batch_size_returns_pending_and_resumes(workspace, stub_tools):
 
 
 def test_rate_limit_sets_backoff_and_defers(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
     cmd = [
-        DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+        DOWNLOAD_SCRIPT, "--interval", "0",
         "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
         capture,
     ]
@@ -160,10 +217,10 @@ def test_rate_limit_sets_backoff_and_defers(workspace, stub_tools):
 
 
 def test_failures_retry_three_times_then_needs_review(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("bad1", feed_index=1)]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("bad1", feed_index=0)]), encoding="utf-8")
     cmd = [
-        DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+        DOWNLOAD_SCRIPT, "--interval", "0",
         "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
         capture,
     ]
@@ -178,28 +235,28 @@ def test_failures_retry_three_times_then_needs_review(workspace, stub_tools):
 
 
 def test_unresolved_post_retried_and_cleared_when_later_capture_resolves(workspace, stub_tools):
-    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     cap1.write_text(
-        make_capture_html([make_post_html("g1", feed_index=1, post_type="gallery", gallery_size=2, sources=[])]),
+        make_capture_json([make_post_data("g1", feed_index=0, kind="gallery", gallery_size=2, sources=[])]),
         encoding="utf-8",
     )
     cmd_base = [
         DOWNLOAD_SCRIPT, "--interval", "0",
         "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
     ]
-    res1 = subprocess.run([*cmd_base, "--all", cap1], env=stub_tools["env"](), capture_output=True, text=True)
+    res1 = subprocess.run([*cmd_base, cap1], env=stub_tools["env"](), capture_output=True, text=True)
     assert res1.returncode == 3
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
         assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == [("g1",)]
 
-    cap2 = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    cap2 = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
     cap2.write_text(
-        make_capture_html([
-            make_post_html("p2", feed_index=1),
-            make_post_html(
+        make_capture_json([
+            make_post_data("p2", feed_index=0),
+            make_post_data(
                 "g1",
-                feed_index=2,
-                post_type="gallery",
+                feed_index=1,
+                kind="gallery",
                 gallery_size=2,
                 sources=[
                     {"kind": "image", "index": 1, "url": "https://i.redd.it/g1a.png"},
@@ -209,27 +266,51 @@ def test_unresolved_post_retried_and_cleared_when_later_capture_resolves(workspa
         ]),
         encoding="utf-8",
     )
-    res2 = subprocess.run([*cmd_base, "--cutoff", "g1", cap2], env=stub_tools["env"](), capture_output=True, text=True)
+    res2 = subprocess.run([*cmd_base, cap2], env=stub_tools["env"](), capture_output=True, text=True)
     assert res2.returncode == 0
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
         assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == []
         assert db.execute("SELECT COUNT(*) FROM media WHERE post_id = 'g1'").fetchone()[0] == 2
 
+    # Unresolved crosspost later resolved to an external non-media link is cached and cleared from unresolved_posts.
+    cap3 = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.json"
+    cap3.write_text(
+        make_capture_json([make_post_data("xp1", feed_index=0, kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/orig9/x/")]),
+        encoding="utf-8",
+    )
+    assert subprocess.run([*cmd_base, cap3], env=stub_tools["env"](), capture_output=True).returncode == 3
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == [("xp1",)]
+
+    cap4 = workspace["inbox"] / "reddit-saved-2026-12-24T15-00-00-000Z.json"
+    cap4.write_text(
+        make_capture_json([
+            make_post_data(
+                "xp1",
+                feed_index=0,
+                kind="crosspost",
+                resolved_kind="link",
+                content_url="https://example.com/article",
+            )
+        ]),
+        encoding="utf-8",
+    )
+    res4 = subprocess.run([*cmd_base, cap4], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res4.returncode == 0, res4.stdout + res4.stderr
+    assert "1 external link post(s) skipped" in res4.stdout
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == []
+        assert db.execute("SELECT post_id FROM resolved_sources WHERE post_id = 'xp1'").fetchone() == ("xp1",)
+
 
 def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     capture.write_text(
-        make_capture_html([
-            make_post_html("mm1", feed_index=1, post_type="multi_media", content_href="https://v.redd.it/mm1"),
-            make_post_html("gif1", feed_index=2, post_type="gif", content_href="https://v.redd.it/gif1"),
-            make_post_html(
-                "xp1",
-                feed_index=3,
-                post_type="crosspost",
-                content_href="https://v.redd.it/xp1",
-                extra_attrs={"data-resolved-post-type": "video"},
-            ),
-            make_post_html("pic1", feed_index=4, post_type="video", content_href="https://v.redd.it/pic1"),
+        make_capture_json([
+            make_post_data("mm1", feed_index=0, kind="multi_media", content_url="https://v.redd.it/mm1"),
+            make_post_data("gif1", feed_index=1, kind="gif", content_url="https://v.redd.it/gif1"),
+            make_post_data("xp1", feed_index=2, kind="crosspost", content_url="https://v.redd.it/xp1", resolved_kind="video"),
+            make_post_data("pic1", feed_index=3, kind="video", content_url="https://v.redd.it/pic1"),
         ]),
         encoding="utf-8",
     )
@@ -237,7 +318,7 @@ def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(
 
     res = subprocess.run(
         [
-            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            DOWNLOAD_SCRIPT, "--interval", "0",
             "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
             capture,
         ],
@@ -260,11 +341,11 @@ def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(
 
 
 def test_publish_error_aborts_batch_without_cascading_failures(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     capture.write_text(
-        make_capture_html([
-            make_post_html("p2", feed_index=1, title="Second"),
-            make_post_html("p1", feed_index=2, title="First"),
+        make_capture_json([
+            make_post_data("p2", feed_index=0, title="Second"),
+            make_post_data("p1", feed_index=1, title="First"),
         ]),
         encoding="utf-8",
     )
@@ -276,7 +357,7 @@ def test_publish_error_aborts_batch_without_cascading_failures(workspace, stub_t
 
     res = subprocess.run(
         [
-            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            DOWNLOAD_SCRIPT, "--interval", "0",
             "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
             capture,
         ],
@@ -295,12 +376,12 @@ def test_publish_error_aborts_batch_without_cascading_failures(workspace, stub_t
 
 def test_corrupted_backoff_file_is_ignored_and_cleaned(workspace, stub_tools):
     (workspace["state"] / "backoff-until").write_text("not-a-number\n", encoding="utf-8")
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
 
     res = subprocess.run(
         [
-            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            DOWNLOAD_SCRIPT, "--interval", "0",
             "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
             capture,
         ],
@@ -317,7 +398,7 @@ def test_incomplete_capture_does_not_shadow_known_source_for_crosspost():
     }
     incomplete_orig = _post("orig1", kind="video", content_url="")
     xp = _post("xp1", kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/orig1/slug/")
-    ready, unresolved, _ = dl_mod.plan_items([xp, incomplete_orig], [xp, incomplete_orig], known)
+    ready, unresolved, _ = dl_mod.plan_items([xp, incomplete_orig], known)
     assert unresolved == {}
     by_post = {post["post_id"]: post for post, _, _ in ready}
     assert by_post["xp1"]["content_url"] == "https://v.redd.it/orig1"
@@ -326,12 +407,12 @@ def test_incomplete_capture_does_not_shadow_known_source_for_crosspost():
 
 def test_invalid_organize_toml_returns_needs_review_not_fatal(workspace, stub_tools):
     workspace["mapping"].write_text('root = "unclosed\n[subreddits]\n', encoding="utf-8")
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
 
     res = subprocess.run(
         [
-            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            DOWNLOAD_SCRIPT, "--interval", "0",
             "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
             capture,
         ],
@@ -343,17 +424,17 @@ def test_invalid_organize_toml_returns_needs_review_not_fatal(workspace, stub_to
 
 
 def test_video_probes_hls_when_dash_lacks_audio_and_uses_video_fallback(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     capture.write_text(
-        make_capture_html([
-            make_post_html("gif1", feed_index=1, post_type="gif", content_href="https://v.redd.it/gif1"),
-            make_post_html("vid1", feed_index=2, post_type="video", content_href="https://v.redd.it/vid1"),
+        make_capture_json([
+            make_post_data("gif1", feed_index=0, kind="gif", content_url="https://v.redd.it/gif1"),
+            make_post_data("vid1", feed_index=1, kind="video", content_url="https://v.redd.it/vid1"),
         ]),
         encoding="utf-8",
     )
     res = subprocess.run(
         [
-            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            DOWNLOAD_SCRIPT, "--interval", "0",
             "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
             capture,
         ],
@@ -376,18 +457,18 @@ def test_video_probes_hls_when_dash_lacks_audio_and_uses_video_fallback(workspac
 
 
 def test_rename_queued_returns_needs_review_on_invalid_mapping(workspace, stub_tools):
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1, author="")]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("p1", feed_index=0, author="")]), encoding="utf-8")
     cmd_base = [
         DOWNLOAD_SCRIPT, "--interval", "0",
         "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
     ]
-    assert subprocess.run([*cmd_base, "--all", capture], env=stub_tools["env"](), capture_output=True).returncode == 0
+    assert subprocess.run([*cmd_base, capture], env=stub_tools["env"](), capture_output=True).returncode == 0
 
     # Corrupt organize.toml and run --rename-queued with updated author metadata.
     workspace["mapping"].write_text('root = "broken\n', encoding="utf-8")
-    updated = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
-    updated.write_text(make_capture_html([make_post_html("p1", feed_index=1, author="alice")]), encoding="utf-8")
+    updated = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
+    updated.write_text(make_capture_json([make_post_data("p1", feed_index=0, author="alice")]), encoding="utf-8")
     res = subprocess.run([*cmd_base, "--rename-queued", updated], env=stub_tools["env"](), capture_output=True, text=True)
     assert res.returncode == 3
     assert "Could not update organizer subreddit mapping" in res.stdout
@@ -395,8 +476,6 @@ def test_rename_queued_returns_needs_review_on_invalid_mapping(workspace, stub_t
 
 
 def test_imgur_removed_placeholder_is_rejected_and_external_links_reported(workspace, stub_tools, monkeypatch):
-    import hashlib
-
     # Unit checks: exact SHA-256 placeholder bytes are rejected, while a legitimate 503-byte 161x81 PNG is accepted.
     placeholder_bytes = b"\x89PNG\r\n\x1a\n" + b"P" * (503 - 8)
     legit_bytes = b"\x89PNG\r\n\x1a\n" + b"L" * (503 - 8)
@@ -413,17 +492,17 @@ def test_imgur_removed_placeholder_is_rejected_and_external_links_reported(works
     assert dl_mod._is_imgur_removed_placeholder("https://i.imgur.com/abc123.png", placeholder_path, same_dims) is True
     assert dl_mod._is_imgur_removed_placeholder("https://i.imgur.com/valid123.png", legit_path, same_dims) is False
 
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     capture.write_text(
-        make_capture_html([
-            make_post_html("lnk1", feed_index=1, post_type="link", content_href="https://example.com/article"),
-            make_post_html("img1", feed_index=2, post_type="image", content_href="https://i.imgur.com/dead123.png"),
+        make_capture_json([
+            make_post_data("lnk1", feed_index=0, kind="link", content_url="https://example.com/article"),
+            make_post_data("img1", feed_index=1, kind="image", content_url="https://i.imgur.com/dead123.png"),
         ]),
         encoding="utf-8",
     )
     res = subprocess.run(
         [
-            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            DOWNLOAD_SCRIPT, "--interval", "0",
             "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
             capture,
         ],
@@ -437,17 +516,15 @@ def test_imgur_removed_placeholder_is_rejected_and_external_links_reported(works
 
 
 def test_download_uses_saved_paths_json_defaults(workspace, stub_tools):
-    import reddit_saved_config as config
-
     custom_mapping = workspace["tmp"] / "custom-config" / "organize.toml"
     custom_mapping.parent.mkdir()
     config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], custom_mapping)
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
 
     # Passing --queue matching the installed queue still uses the installed custom mapping.
     res = subprocess.run(
-        [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], "--queue", workspace["queue"], capture],
+        [DOWNLOAD_SCRIPT, "--interval", "0", "--state", workspace["state"], "--queue", workspace["queue"], capture],
         env=stub_tools["env"](), capture_output=True, text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
@@ -458,7 +535,7 @@ def test_download_uses_saved_paths_json_defaults(workspace, stub_tools):
     # Corrupted paths.json fails cleanly instead of silently falling back to defaults.
     (workspace["state"] / "paths.json").write_text("{broken json", encoding="utf-8")
     bad = subprocess.run(
-        [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], capture],
+        [DOWNLOAD_SCRIPT, "--interval", "0", "--state", workspace["state"], capture],
         env=stub_tools["env"](), capture_output=True, text=True,
     )
     assert bad.returncode == 1
@@ -466,19 +543,16 @@ def test_download_uses_saved_paths_json_defaults(workspace, stub_tools):
 
 
 def test_download_does_not_create_shadow_parent_for_unmounted_paths_json_queue(workspace, stub_tools):
-    import reddit_saved_config as config
-
     unmounted_queue = workspace["tmp"] / "unmounted-cloud" / "Media Queue"
     config.save_configured_paths(workspace["state"], workspace["inbox"], unmounted_queue, workspace["mapping"])
-    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    capture.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
 
     for extra_args in ([], ["--queue", unmounted_queue]):
         res = subprocess.run(
-            [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], *extra_args, capture],
+            [DOWNLOAD_SCRIPT, "--interval", "0", "--state", workspace["state"], *extra_args, capture],
             env=stub_tools["env"](), capture_output=True, text=True,
         )
         assert res.returncode == 1
         assert "Queue is unavailable" in res.stdout
         assert not unmounted_queue.parent.exists()
-

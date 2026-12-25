@@ -1,28 +1,32 @@
 """Tests for reddit-saved-schedule end-to-end orchestration and reddit_saved_backup."""
 
+import json
 import sqlite3
 import subprocess
 import zipfile
 
+import pytest
+
 import reddit_saved_backup as backup
-from tests.helpers import REPO_ROOT, make_capture_html, make_post_html
+import reddit_saved_capture as capture_mod
+import reddit_saved_config as config
+import reddit_saved_metadata as metadata
+from tests.helpers import REPO_ROOT, load_script, make_capture_json, make_post_data
 
 
 SCHEDULE_SCRIPT = REPO_ROOT / "reddit-saved-schedule"
 
 
-def test_schedule_backfill_incremental_and_backup_rotation(workspace, stub_tools):
-    (workspace["state"] / "cutoff.txt").write_text("all-captured-posts\n", encoding="utf-8")
-    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+def test_schedule_processes_oldest_first_tracks_coverage_and_rotates_backups(workspace, stub_tools):
+    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
     cap1.write_text(
-        make_capture_html([
-            make_post_html("p1", feed_index=1),
-        ]),
+        make_capture_json([make_post_data("p1", feed_index=0)], captured_at="2026-12-24T12:00:00Z"),
         encoding="utf-8",
     )
 
     cmd = [
         SCHEDULE_SCRIPT,
+        "--interval", "0",
         "--inbox", workspace["inbox"],
         "--state", workspace["state"],
         "--queue", workspace["queue"],
@@ -30,9 +34,11 @@ def test_schedule_backfill_incremental_and_backup_rotation(workspace, stub_tools
     ]
     res1 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
     assert res1.returncode == 0, res1.stdout + res1.stderr
-    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p1"
     assert not cap1.exists()
     assert (workspace["inbox"] / "Processed" / cap1.name).is_file()
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert capture_mod.get_coverage_state(db)[0] == "p1"
+        assert capture_mod.list_open_gaps(db) == []
 
     latest_zip = workspace["backup"] / backup.LATEST
     prev_zip = workspace["backup"] / backup.PREVIOUS
@@ -40,7 +46,7 @@ def test_schedule_backfill_incremental_and_backup_rotation(workspace, stub_tools
     assert not prev_zip.exists()
     manifest1 = backup.read_manifest(latest_zip)
     assert manifest1 is not None
-    assert {"archive.sqlite3", "cutoff.txt", "organize.toml"}.issubset(manifest1["files"])
+    assert {"archive.sqlite3", "organize.toml"}.issubset(manifest1["files"])
 
     # Idle run with no state change leaves backup untouched.
     res_idle = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
@@ -48,49 +54,98 @@ def test_schedule_backfill_incremental_and_backup_rotation(workspace, stub_tools
     assert "Updated personal state backup" not in res_idle.stdout
     assert not prev_zip.exists()
 
-    # Incremental capture with new post p2 rotates latest -> previous.
-    cap2 = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    # Drop two new captures together: oldest (13:00) bridges p2->p1, newest (14:00) bridges p3->p2.
+    cap2 = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
     cap2.write_text(
-        make_capture_html([
-            make_post_html("p2", feed_index=1),
-            make_post_html("p1", feed_index=2),
-        ]),
+        make_capture_json(
+            [make_post_data("p2", feed_index=0), make_post_data("p1", feed_index=1)],
+            captured_at="2026-12-24T13:00:00Z",
+        ),
+        encoding="utf-8",
+    )
+    cap3 = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.json"
+    cap3.write_text(
+        make_capture_json(
+            [
+                make_post_data("p3", feed_index=0),
+                make_post_data("p2", feed_index=1),
+                make_post_data("p1", feed_index=2),
+            ],
+            captured_at="2026-12-24T14:00:00Z",
+        ),
+        encoding="utf-8",
+    )
+    # With --batch-size 1, budget is shared across captures: cap2 completes, cap3 is deferred (75), and backup updates.
+    res_limited = subprocess.run([*cmd, "--batch-size", "1"], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_limited.returncode == 75, res_limited.stdout + res_limited.stderr
+    assert "Batch limit reached" in res_limited.stdout
+    assert (workspace["inbox"] / "Processed" / cap2.name).is_file()
+    assert cap3.is_file()
+    assert prev_zip.is_file()
+    assert backup.read_manifest(prev_zip) == manifest1
+
+    # Next run finishes cap3 cleanly.
+    res2 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    assert (workspace["inbox"] / "Processed" / cap3.name).is_file()
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert capture_mod.get_coverage_state(db)[0] == "p3"
+        assert capture_mod.list_open_gaps(db) == []
+    assert backup.read_manifest(latest_zip)["files"] != manifest1["files"]
+
+
+def test_schedule_records_and_later_closes_coverage_gap_without_blocking_downloads(workspace, stub_tools):
+    cmd = [
+        SCHEDULE_SCRIPT,
+        "--interval", "0",
+        "--inbox", workspace["inbox"],
+        "--state", workspace["state"],
+        "--queue", workspace["queue"],
+        "--mapping", workspace["mapping"],
+    ]
+    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    cap1.write_text(
+        make_capture_json([make_post_data("p5", feed_index=0)], captured_at="2026-12-24T12:00:00Z"),
+        encoding="utf-8",
+    )
+    assert subprocess.run(cmd, env=stub_tools["env"](), capture_output=True).returncode == 0
+
+    # Short scroll stops at p2 without overlapping p5: still downloads p0..p2 and records gap (p2 -> p5).
+    cap2 = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
+    cap2.write_text(
+        make_capture_json(
+            [make_post_data("p0", feed_index=0), make_post_data("p2", feed_index=1)],
+            captured_at="2026-12-24T13:00:00Z",
+        ),
         encoding="utf-8",
     )
     res2 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
     assert res2.returncode == 0, res2.stdout + res2.stderr
-    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p2"
+    assert "Opened coverage gap (p2 -> p5)" in res2.stdout
     assert (workspace["inbox"] / "Processed" / cap2.name).is_file()
-    assert prev_zip.is_file()
-    assert backup.read_manifest(prev_zip) == manifest1
-    assert backup.read_manifest(latest_zip)["files"] != manifest1["files"]
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert capture_mod.get_coverage_state(db)[0] == "p0"
+        assert [(n, o) for n, o, *_ in capture_mod.list_open_gaps(db)] == [("p2", "p5")]
 
-
-def test_schedule_rejects_incremental_gap_before_cutoff(workspace, stub_tools):
-    (workspace["state"] / "cutoff.txt").write_text("p3\n", encoding="utf-8")
-    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    cap.write_text(
-        make_capture_html([
-            make_post_html("p1", feed_index=1),
-            # Gap at feed_index=2
-            make_post_html("p3", feed_index=3),
-        ]),
+    # Mid-feed capture bridging p2..p5 downloads p3/p4 and closes the gap automatically.
+    cap3 = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.json"
+    cap3.write_text(
+        make_capture_json(
+            [
+                make_post_data("p2", feed_index=1),
+                make_post_data("p3", feed_index=2),
+                make_post_data("p5", feed_index=3),
+            ],
+            captured_at="2026-12-24T14:00:00Z",
+        ),
         encoding="utf-8",
     )
-    res = subprocess.run(
-        [
-            SCHEDULE_SCRIPT,
-            "--inbox", workspace["inbox"],
-            "--state", workspace["state"],
-            "--queue", workspace["queue"],
-            "--mapping", workspace["mapping"],
-        ],
-        env=stub_tools["env"](), capture_output=True, text=True,
-    )
-    assert res.returncode == 1
-    assert "has gaps before the cutoff" in res.stdout
-    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p3"
-    assert cap.is_file()
+    res3 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res3.returncode == 0, res3.stdout + res3.stderr
+    assert "Closed coverage gap (p2 -> p5)" in res3.stdout
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert capture_mod.get_coverage_state(db)[0] == "p0"
+        assert capture_mod.list_open_gaps(db) == []
 
 
 def test_backup_rejects_corrupt_zip_and_defers_pending_media(workspace):
@@ -98,14 +153,10 @@ def test_backup_rejects_corrupt_zip_and_defers_pending_media(workspace):
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (post_id, item))")
         db.execute("INSERT INTO media VALUES ('p1', 0, 'file.png', 1)")
-    (workspace["state"] / "cutoff.txt").write_text("p1\n", encoding="utf-8")
 
     # Pending media prevents backup snapshot.
-    try:
+    with pytest.raises(sqlite3.DatabaseError, match="pending media"):
         backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"])
-        assert False, "Expected backup_state to defer when pending != 0"
-    except sqlite3.DatabaseError as error:
-        assert "pending media" in str(error)
 
     # Mark published and verify corrupt latest.zip is detected and replaced cleanly.
     with sqlite3.connect(db_path) as db:
@@ -120,9 +171,6 @@ def test_backup_rejects_corrupt_zip_and_defers_pending_media(workspace):
 
 
 def test_schedule_idle_run_drains_pending_staging_and_refreshes_exports_before_backup(workspace, stub_tools):
-    import json
-    import reddit_saved_metadata as metadata
-
     staging = workspace["state"] / "staging"
     staging.mkdir()
     fname = "r_origami u_alice posted-2026-11-17 id-p1 single downloaded-2026-12-24 image-1x1 Fold.png"
@@ -132,7 +180,6 @@ def test_schedule_idle_run_drains_pending_staging_and_refreshes_exports_before_b
         metadata.create_tables(db)
         db.execute("INSERT INTO media VALUES ('p1', 0, ?, 1)", (fname,))
         metadata.write_metadata(db, {"post_id": "p1", "item": 0, "subreddit": "origami", "title": "Fold"})
-    (workspace["state"] / "cutoff.txt").write_text("p1\n", encoding="utf-8")
 
     res = subprocess.run(
         [
@@ -163,9 +210,6 @@ def test_schedule_idle_run_drains_pending_staging_and_refreshes_exports_before_b
 
 
 def test_schedule_idle_run_refreshes_exports_when_db_only_recovery_finalizes_rows(workspace, stub_tools):
-    import json
-    import reddit_saved_metadata as metadata
-
     # Simulate a crash after the file was moved to queue (or renamed) but before SQLite committed.
     fname = "r_generative u_alice posted-2026-11-17 id-p2 single downloaded-2026-12-24 image-1x1 Wave.png"
     (workspace["queue"] / fname).write_bytes(b"already-in-queue")
@@ -174,7 +218,6 @@ def test_schedule_idle_run_refreshes_exports_when_db_only_recovery_finalizes_row
         metadata.create_tables(db)
         db.execute("INSERT INTO media VALUES ('p2', 0, ?, 1)", (fname,))
         metadata.write_metadata(db, {"post_id": "p2", "item": 0, "subreddit": "generative", "title": "Wave"})
-    (workspace["state"] / "cutoff.txt").write_text("p2\n", encoding="utf-8")
 
     res = subprocess.run(
         [
@@ -197,9 +240,7 @@ def test_schedule_idle_run_refreshes_exports_when_db_only_recovery_finalizes_row
         assert 'generative = ""' in zf.read("organize.toml").decode("utf-8")
 
 
-def test_schedule_logs_when_cutoff_unset_and_rotates_large_log(workspace, stub_tools):
-    from tests.helpers import load_script
-
+def test_schedule_warns_on_legacy_html_and_rotates_large_log(workspace, stub_tools):
     sched_mod = load_script("reddit-saved-schedule")
     run_log = workspace["state"] / "run.log"
     run_log.write_bytes(b"x" * 200)
@@ -207,11 +248,16 @@ def test_schedule_logs_when_cutoff_unset_and_rotates_large_log(workspace, stub_t
     assert run_log.stat().st_size == 0
     assert (workspace["state"] / "run.log.1").stat().st_size == 200
 
-    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    cap.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    legacy = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    legacy.write_text("<html></html>", encoding="utf-8")
+    bad_json = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    good_json = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
+    good_json.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
     res = subprocess.run(
         [
             SCHEDULE_SCRIPT,
+            "--interval", "0",
             "--inbox", workspace["inbox"],
             "--state", workspace["state"],
             "--queue", workspace["queue"],
@@ -219,16 +265,17 @@ def test_schedule_logs_when_cutoff_unset_and_rotates_large_log(workspace, stub_t
         ],
         env=stub_tools["env"](), capture_output=True, text=True,
     )
-    assert res.returncode == 0
-    assert "Waiting for initial cutoff" in res.stdout
+    assert res.returncode == 3
+    assert "Ignoring 1 legacy HTML file(s)" in res.stdout
+    assert "Skipping invalid capture" in res.stdout
+    assert bad_json.is_file()
+    assert (workspace["inbox"] / "Processed" / good_json.name).is_file()
+    assert (workspace["backup"] / backup.LATEST).is_file()
 
 
 def test_schedule_uses_paths_json_and_blocks_unmounted_queue_parent(workspace, stub_tools):
-    import reddit_saved_config as config
-
-    (workspace["state"] / "cutoff.txt").write_text("all-captured-posts\n", encoding="utf-8")
-    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
-    cap.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    cap.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
 
     # Unmounted queue parent refuses to run instead of letting downloader create a shadow directory.
     unmounted_queue = workspace["tmp"] / "unmounted-drive" / "Media Queue"
@@ -266,12 +313,9 @@ def test_schedule_uses_paths_json_and_blocks_unmounted_queue_parent(workspace, s
 
 
 def test_backup_refuses_to_drop_missing_organize_toml_and_rotates_validated_copy(workspace, monkeypatch):
-    import pytest
-
     db_path = workspace["state"] / "archive.sqlite3"
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (post_id, item))")
-    (workspace["state"] / "cutoff.txt").write_text("p1\n", encoding="utf-8")
     workspace["mapping"].write_text('root = ""\n[subreddits]\n', encoding="utf-8")
 
     assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
@@ -294,4 +338,3 @@ def test_backup_refuses_to_drop_missing_organize_toml_and_rotates_validated_copy
     assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
     assert backup.read_manifest(workspace["backup"] / backup.PREVIOUS) == first_manifest
     assert backup.read_manifest(workspace["backup"] / backup.LATEST) is not None
-
