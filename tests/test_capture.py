@@ -90,6 +90,11 @@ def test_load_capture_rejects_schema_and_ordering_violations(tmp_path):
             json.dumps(unhashable_kind_payload),
             "sources\\[0\\]\\.kind",
         ),
+        (
+            "huge-gallery-size",
+            make_capture_json([make_post_data("p0", feed_index=0, kind="gallery", gallery_size=1_000_000_000)]),
+            "gallery_size",
+        ),
     ]
     for name, body, pattern in bad_cases:
         path = tmp_path / f"{name}.json"

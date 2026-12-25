@@ -10,6 +10,7 @@ import re
 SCHEMA_VERSION = 1
 CAPTURE_SOURCE = "reddit-saved"
 ANCHOR_WINDOW_SIZE = 10
+MAX_GALLERY_SIZE = 1000
 POST_ID_RE = re.compile(r"^[a-z0-9]+$")
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SOURCE_KINDS = frozenset({"image", "dash", "hls"})
@@ -70,8 +71,8 @@ def _validate_post(raw, index, captured_at, seen_ids, skipped_set):
         raise CaptureError(f"posts[{index}].content_url must be a string")
 
     gallery_size = raw.get("gallery_size")
-    if not _is_non_negative_int(gallery_size):
-        raise CaptureError(f"posts[{index}].gallery_size must be a non-negative integer")
+    if not _is_non_negative_int(gallery_size) or gallery_size > MAX_GALLERY_SIZE:
+        raise CaptureError(f"posts[{index}].gallery_size must be an integer between 0 and {MAX_GALLERY_SIZE}")
 
     author = raw.get("author")
     if not isinstance(author, str):

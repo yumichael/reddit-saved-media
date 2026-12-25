@@ -382,8 +382,9 @@
       const idx = parseFeedIndex(card.getAttribute("feedindex"));
       if (!id) {
         if (idx !== null) {
-          if (!knownPostIndices.has(idx)) unidentifiedSlots.add(idx);
-        } else if (!knownCardIds.has(card)) {
+          unidentifiedNoIndex.delete(card);
+          if (idMismatch || !knownPostIndices.has(idx)) unidentifiedSlots.add(idx);
+        } else if (idMismatch || !knownCardIds.has(card)) {
           unidentifiedNoIndex.add(card);
         }
         return;
