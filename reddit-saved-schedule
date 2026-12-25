@@ -6,13 +6,15 @@ from contextlib import closing
 import fcntl
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_backup import backup_state
 import reddit_saved_metadata as metadata
 
@@ -21,23 +23,49 @@ TOOLS = Path(__file__).resolve().parent
 BACKFILL = "all-captured-posts"
 NEEDS_REVIEW = 3
 PENDING = 75
+MAX_LOG_BYTES = 5_000_000
 
 
 def log(message):
     print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}", flush=True)
 
 
+def rotate_log(log_path, max_bytes=MAX_LOG_BYTES):
+    """Rotate run.log to run.log.1 and truncate in place when it exceeds max_bytes."""
+    try:
+        if not log_path.is_file() or log_path.stat().st_size <= max_bytes:
+            return False
+        rotated = log_path.with_name(f"{log_path.name}.1")
+        with tempfile.NamedTemporaryFile(dir=log_path.parent, prefix=f".{rotated.name}-", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            shutil.copyfile(log_path, temp_path)
+            temp_path.replace(rotated)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        os.truncate(log_path, 0)
+        return True
+    except OSError:
+        return False
+
+
 def process(inbox, state, queue, mapping):
     cutoff_file = state / "cutoff.txt"
-    if not cutoff_file.is_file() or not (cutoff := cutoff_file.read_text(encoding="utf-8").strip()):
-        return 0
+    cutoff = cutoff_file.read_text(encoding="utf-8").strip() if cutoff_file.is_file() else ""
     processed = inbox / "Processed"
     # Recognize captures completed by earlier installations as well.
     last_processed = max((path.name for folder in (processed, state / "processed")
                           for path in folder.glob("reddit-saved-*.html")), default="")
     captures = sorted(path for path in inbox.glob("reddit-saved-*.html") if path.name > last_processed)
+    if not cutoff:
+        if captures:
+            log(f"Waiting for initial cutoff in cutoff.txt; {len(captures)} capture(s) pending in {inbox}.")
+        return 0
     if not captures:
         return 0
+    if not queue.parent.is_dir():
+        log(f"Queue parent folder is unavailable: {queue.parent}")
+        return 1
 
     backfill = cutoff == BACKFILL
     snapshot = captures[0] if backfill else captures[-1]
@@ -92,31 +120,45 @@ def process(inbox, state, queue, mapping):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inbox", type=Path, default=DEFAULT_INBOX)
+    parser.add_argument("--inbox", type=Path, help="capture inbox folder; defaults to installed or standard inbox")
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
-    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
-    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the inbox parent")
+    parser.add_argument("--queue", type=Path, help="media queue folder; defaults to installed or standard queue")
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed mapping or the inbox parent")
     args = parser.parse_args()
     os.umask(0o077)
     args.state.mkdir(parents=True, exist_ok=True)
+    try:
+        saved_paths = configured_paths(args.state)
+    except (OSError, ValueError) as error:
+        log(str(error))
+        return 1
+    inbox = args.inbox if args.inbox is not None else saved_paths["inbox"]
+    queue = args.queue if args.queue is not None else saved_paths["queue"]
+    if args.mapping is not None:
+        mapping = args.mapping
+    elif args.inbox is not None and args.inbox.expanduser().resolve() != saved_paths["inbox"].expanduser().resolve():
+        mapping = args.inbox.parent / DEFAULT_MAPPING.name
+    else:
+        mapping = saved_paths["mapping"]
+
     with (args.state / "schedule.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        mapping = args.mapping or args.inbox.parent / DEFAULT_MAPPING.name
-        status = process(args.inbox, args.state, args.queue, mapping)
+        rotate_log(args.state / "run.log")
+        status = process(inbox, args.state, queue, mapping)
         if status in (0, PENDING):
             # PENDING is also the normal batch-limit exit; preserve committed progress.
             try:
                 with (args.state / "run.lock").open("a") as run_lock:
                     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     archive = args.state / "archive.sqlite3"
-                    if archive.is_file() and args.queue.is_dir():
+                    if archive.is_file() and queue.is_dir():
                         with closing(sqlite3.connect(archive)) as db:
                             before_changes = db.total_changes
-                            metadata.publish_pending(db, args.state / "staging", args.queue)
-                            metadata.publish_renames(db, args.queue)
+                            metadata.publish_pending(db, args.state / "staging", queue)
+                            metadata.publish_renames(db, queue)
                             if db.total_changes > before_changes:
                                 metadata.create_tables(db)
                                 metadata.export_index(db, args.state)
@@ -125,7 +167,7 @@ def main():
                                         log("Updated organizer subreddit mapping")
                                 except (OSError, ValueError) as error:
                                     log(f"Could not update organizer subreddit mapping: {error}")
-                    if backup_state(args.state, args.inbox.parent / "Backup", mapping):
+                    if backup_state(args.state, inbox.parent / "Backup", mapping):
                         log("Updated personal state backup")
             except BlockingIOError:
                 log("State backup deferred because a downloader or organizer is active.")

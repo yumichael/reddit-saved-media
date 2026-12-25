@@ -3,6 +3,7 @@
 import filecmp
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import unicodedata
@@ -12,15 +13,89 @@ from pathlib import Path
 from reddit_saved_fs import move_exclusive, preserve_creation_time
 
 
+MAX_FILENAME_BYTES = 210
+
+
 class PublishError(OSError):
     """Raised when a staged media file cannot be published into the queue."""
+
+
+def _find_ffprobe(ffmpeg):
+    ffmpeg_path = Path(ffmpeg)
+    if ffmpeg_path.parent != Path("."):
+        sibling = ffmpeg_path.with_name("ffprobe")
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which("ffprobe")
+
+
+def _stream_rotation(stream):
+    for side_data in stream.get("side_data_list") or ():
+        if "rotation" in side_data:
+            try:
+                return int(round(float(side_data["rotation"])))
+            except (TypeError, ValueError):
+                pass
+    rotate_tag = (stream.get("tags") or {}).get("rotate")
+    if rotate_tag is not None:
+        try:
+            return int(round(float(rotate_tag)))
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def _inspect_with_ffprobe(path, ffprobe, is_video):
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return None
+    streams = payload.get("streams") or []
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    primary = next(
+        (s for s in video_streams if not (s.get("disposition") or {}).get("attached_pic")),
+        None if is_video else (video_streams[0] if video_streams else None),
+    )
+    info = {}
+    if primary:
+        width, height = primary.get("width"), primary.get("height")
+        if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+            if abs(_stream_rotation(primary)) % 180 == 90:
+                width, height = height, width
+            info["width"], info["height"] = width, height
+    if is_video:
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        if primary or has_audio:
+            info["has_audio"] = has_audio
+        duration_raw = (payload.get("format") or {}).get("duration") or (primary.get("duration") if primary else None)
+        if duration_raw is not None:
+            try:
+                info["duration_ms"] = round(1000 * float(duration_raw))
+            except (TypeError, ValueError):
+                pass
+    return info
 
 
 def inspect_file(path, post_kind, ffmpeg):
     kind = "gif" if path.suffix.lower() == ".gif" else "image"
     technical = {"media_type": kind, "byte_count": path.stat().st_size}
+    ffprobe = _find_ffprobe(ffmpeg)
     if post_kind == "video" or path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
         technical["media_type"] = "video"
+        if ffprobe:
+            probed = _inspect_with_ffprobe(path, ffprobe, is_video=True)
+            if probed:
+                technical.update(probed)
+                return technical
         try:
             result = subprocess.run(
                 [ffmpeg, "-hide_banner", "-nostdin", "-i", path],
@@ -43,11 +118,15 @@ def inspect_file(path, post_kind, ffmpeg):
                 ["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
                 capture_output=True, text=True, timeout=15,
             )
+            for key, label in (("width", "pixelWidth"), ("height", "pixelHeight")):
+                if match := re.search(rf"(?m)^\s*{label}: (\d+)\s*$", result.stdout):
+                    technical[key] = int(match[1])
         except (OSError, subprocess.TimeoutExpired):
-            return technical
-        for key, label in (("width", "pixelWidth"), ("height", "pixelHeight")):
-            if match := re.search(rf"(?m)^\s*{label}: (\d+)\s*$", result.stdout):
-                technical[key] = int(match[1])
+            pass
+        if ("width" not in technical or "height" not in technical) and ffprobe:
+            probed = _inspect_with_ffprobe(path, ffprobe, is_video=False)
+            if probed:
+                technical.update(probed)
     return technical
 
 
@@ -68,6 +147,56 @@ def describe_file(post, index, sources, path, ffmpeg, downloaded_at):
         "post_type": post["kind"],
         **technical,
     }
+
+
+def _grapheme_clusters(text):
+    """Split NFC text into grapheme clusters (combining marks, variation selectors, skin tones, ZWJ, flags)."""
+    clusters = []
+    i = 0
+    length = len(text)
+    while i < length:
+        start = i
+        code = ord(text[i])
+        if 0x1F1E6 <= code <= 0x1F1FF and i + 1 < length and 0x1F1E6 <= ord(text[i + 1]) <= 0x1F1FF:
+            i += 2
+        else:
+            i += 1
+        while i < length:
+            ch = text[i]
+            c = ord(ch)
+            if (
+                unicodedata.category(ch).startswith("M")
+                or ch in {"\ufe0e", "\ufe0f"}
+                or 0x1F3FB <= c <= 0x1F3FF
+                or 0xE0020 <= c <= 0xE007F
+            ):
+                # Indic virama (canonical combining class 9) joins the following consonant into one conjunct.
+                # Leave a following ZWJ for the joiner branch so virama+ZWJ+consonant stays one cluster.
+                if unicodedata.combining(ch) == 9 and i + 1 < length and text[i + 1] != "\u200d":
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if ch == "\u200d" and i + 1 < length:
+                i += 2
+                continue
+            break
+        clusters.append(text[start:i])
+    return clusters
+
+
+def _truncate_title(title, max_bytes):
+    if len(title.encode("utf-8")) <= max_bytes:
+        return title.rstrip(". ")
+    kept = []
+    used = 0
+    for cluster in _grapheme_clusters(title):
+        size = len(cluster.encode("utf-8"))
+        if used + size > max_bytes:
+            break
+        kept.append(cluster)
+        used += size
+    return "".join(kept).rstrip(". ")
 
 
 def filename_for(details, suffix):
@@ -96,8 +225,8 @@ def filename_for(details, suffix):
     fields = (subreddit_field, author_field, posted_field, post_id, position, f"downloaded-{downloaded}", media)
     # The seven metadata fields are space-free. Everything after them is title.
     prefix = " ".join(fields) + " "
-    room = max(0, 255 - len((prefix + suffix).encode("utf-8")))
-    title = title.encode("utf-8")[:room].decode("utf-8", errors="ignore").rstrip(". ") or "Untitled"
+    room = max(0, MAX_FILENAME_BYTES - len((prefix + suffix).encode("utf-8")))
+    title = _truncate_title(title, room) or "Untitled"
     return f"{prefix}{title}{suffix}"
 
 

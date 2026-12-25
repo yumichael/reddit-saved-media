@@ -37,7 +37,10 @@ if url in fail_urls:
     sys.exit(1)
 
 ext = Path(urlsplit(url).path).suffix or ".png"
-out = dest / f"downloaded{{ext}}"
+if os.environ.get("STUB_IMGUR_REMOVED") == "1" and "i.imgur.com" in url:
+    out = dest / "removed.png"
+else:
+    out = dest / f"downloaded{{ext}}"
 out.write_bytes(PNG)
 """
 

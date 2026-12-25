@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths
 from reddit_saved_fs import move_exclusive, preserve_creation_time, rename_exclusive
 import reddit_saved_metadata as metadata
 
@@ -86,9 +86,10 @@ def recover_moves(db, queue, dry_run):
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'organized_media'"
     ).fetchone():
-        return set(), 0
+        return set(), set(), 0
 
-    completed = set()
+    blocked = set()
+    previously_organized = set()
     issues = 0
     for post_id, item, filename, name, organized_at in db.execute(
         "SELECT m.post_id, m.item, m.filename, o.destination, o.organized_at "
@@ -96,12 +97,12 @@ def recover_moves(db, queue, dry_run):
     ).fetchall():
         key = post_id, item
         if organized_at:
-            completed.add(key)
+            previously_organized.add(key)
             continue
         source, destination = queue / filename, Path(name)
         if dry_run:
             print(f"Pending move: {source.name} -> {destination}")
-            completed.add(key)
+            blocked.add(key)
             continue
         try:
             if exists(destination):
@@ -113,24 +114,27 @@ def recover_moves(db, queue, dry_run):
                     preserve_creation_time(source, destination)
                     source.unlink()
                 finish_move(db, key)
-                completed.add(key)
+                blocked.add(key)
                 print(f"Recovered move: {destination}")
             else:
                 # The move had not published a destination. Use the current mapping next.
                 with db:
                     db.execute("DELETE FROM organized_media WHERE post_id = ? AND item = ?", key)
         except OSError as error:
-            completed.add(key)
+            blocked.add(key)
             issues += 1
             print(f"Could not reconcile {source.name}: {error}", file=sys.stderr)
-    return completed, issues
+    return blocked, previously_organized, issues
 
 
 def organize(db, queue, state, root, folders, invalid, dry_run):
+    if root is not None and not root.is_dir():
+        print(f"Configured root folder is missing or not mounted: {root}", file=sys.stderr)
+        return 1
     if not dry_run:
         metadata.create_tables(db)
         metadata.publish_renames(db, queue)
-    completed, issues = recover_moves(db, queue, dry_run)
+    blocked, previously_organized, issues = recover_moves(db, queue, dry_run)
     archived = {
         filename: (post_id, item, details)
         for post_id, item, filename, details in db.execute(
@@ -151,7 +155,7 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
             continue
         post_id, item, stored_details = archived[source.name]
         key = post_id, item
-        if key in completed:
+        if key in blocked:
             continue
         if not stored_details:
             issues += 1
@@ -178,14 +182,20 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
             if exists(destination):
                 raise FileExistsError(f"Destination already exists: {destination}")
 
+            reorganizing = key in previously_organized
             if dry_run:
-                print(f"Would move: {source.name} -> {destination}")
+                verb = "Would re-organize" if reorganizing else "Would move"
+                print(f"{verb}: {source.name} -> {destination}")
             else:
                 with db:
-                    db.execute("INSERT INTO organized_media VALUES (?, ?, ?, NULL)", (*key, str(destination)))
+                    db.execute(
+                        "INSERT OR REPLACE INTO organized_media VALUES (?, ?, ?, NULL)",
+                        (*key, str(destination)),
+                    )
                 move_exclusive(source, destination)
                 finish_move(db, key)
-                print(f"Moved: {destination}")
+                verb = "Re-organized" if reorganizing else "Moved"
+                print(f"{verb}: {destination}")
             moved += 1
         except (OSError, ValueError, KeyError) as error:
             issues += 1
@@ -206,14 +216,17 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="preview moves without modifying files or the archive")
-    parser.add_argument("--mapping", type=Path, default=DEFAULT_MAPPING)
-    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed or standard mapping")
+    parser.add_argument("--queue", type=Path, help="media queue folder; defaults to installed or standard queue")
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("The organizer requires macOS.")
-    mapping, queue, state = (path.expanduser().absolute() for path in (args.mapping, args.queue, args.state))
+    state = args.state.expanduser().absolute()
     try:
+        saved_paths = configured_paths(state)
+        mapping = (args.mapping if args.mapping is not None else saved_paths["mapping"]).expanduser().absolute()
+        queue = (args.queue if args.queue is not None else saved_paths["queue"]).expanduser().absolute()
         root, folders, invalid = read_mapping(mapping)
         archive = state / "archive.sqlite3"
         if not archive.is_file():
@@ -222,18 +235,21 @@ def main():
         os.umask(0o077)
         if not queue.is_dir():
             raise ValueError(f"Media queue is unavailable: {queue}")
+        if args.dry_run:
+            db = sqlite3.connect(f"{archive.as_uri()}?mode=ro", uri=True)
+            try:
+                return organize(db, queue, state, root, folders, invalid, dry_run=True)
+            finally:
+                db.close()
         with (state / "run.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print("A downloader or organizer run is active. Retry after it exits.", file=sys.stderr)
                 return 75
-            if args.dry_run:
-                db = sqlite3.connect(f"{archive.as_uri()}?mode=ro", uri=True)
-            else:
-                db = sqlite3.connect(archive)
+            db = sqlite3.connect(archive)
             try:
-                return organize(db, queue, state, root, folders, invalid, args.dry_run)
+                return organize(db, queue, state, root, folders, invalid, dry_run=False)
             finally:
                 db.close()
     except (OSError, ValueError, sqlite3.Error) as error:

@@ -79,29 +79,41 @@ def backup_state(state, backup, mapping):
 
     backup.mkdir(exist_ok=True)
     latest, previous = backup / LATEST, backup / PREVIOUS
-    old_manifest = read_manifest(latest)
     with tempfile.TemporaryDirectory(prefix="reddit-state-backup-") as directory:
-        staging = Path(directory)
+        work = Path(directory)
+        staging = work / "files"
+        staging.mkdir()
+        staged_previous = work / "previous.zip"
+        try:
+            shutil.copyfile(latest, staged_previous)
+        except OSError:
+            staged_previous = None
+        old_manifest = read_manifest(staged_previous) if staged_previous else None
+        if old_manifest and "organize.toml" in old_manifest["files"] and not mapping.is_file():
+            raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
+
         snapshot_archive(archive, staging / archive.name)
         inputs = {"cutoff.txt": cutoff, "picture-only-posts.txt": state / "picture-only-posts.txt",
-                  "organize.toml": mapping}
+                  "organize.toml": mapping, "paths.json": state / "paths.json"}
         inputs.update((path.name, path) for path in state.glob("queue-creation-dates-before-*.json"))
         for name, source in inputs.items():
             if source.is_file():
                 shutil.copyfile(source, staging / name)
         files = {path.name: sha256(path) for path in sorted(staging.iterdir())}
+        if old_manifest and "organize.toml" in old_manifest["files"] and "organize.toml" not in files:
+            raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
         if old_manifest and old_manifest["files"] == files:
             return False
 
         manifest = {"created_at": datetime.now(timezone.utc).isoformat(), "files": files}
-        bundle = staging / LATEST
+        bundle = work / LATEST
         with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as output:
             for name in files:
                 output.write(staging / name, name)
             output.writestr(MANIFEST, json.dumps(manifest, indent=2) + "\n")
         if read_manifest(bundle) != manifest:
             raise OSError("Could not verify the state backup ZIP.")
-        if old_manifest and read_manifest(latest) == old_manifest:
-            publish(latest, previous)
+        if old_manifest:
+            publish(staged_previous, previous)
         publish(bundle, latest)
         return True

@@ -253,3 +253,84 @@ def test_sync_mapping_ignores_bracket_lines_inside_multiline_strings(workspace):
         'keep = true\n'
     )
 
+
+def test_organize_reorganizes_file_moved_back_to_queue_and_dry_run_ignores_run_lock(workspace, python_env):
+    import fcntl
+
+    old_dir = workspace["root"] / "Old"
+    new_dir = workspace["root"] / "New"
+    old_dir.mkdir(parents=True)
+    new_dir.mkdir(parents=True)
+    workspace["mapping"].write_text(
+        f'root = {json.dumps(str(workspace["root"]))}\n\n[subreddits]\norigami = "New"\n',
+        encoding="utf-8",
+    )
+    fname = "r_origami u_alice posted-2026-11-17 id-p1 single downloaded-2026-12-24 image-1x1 Fold.png"
+    (workspace["queue"] / fname).write_bytes(PNG_1X1)
+    _seed_archive_item(
+        workspace, "p1", "origami", fname,
+        organized_dest=old_dir / fname,
+        organized_at="2026-12-24T12:00:00+00:00",
+    )
+
+    # Dry-run succeeds even while another process holds run.lock exclusively.
+    with (workspace["state"] / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        dry = subprocess.run(
+            [ORGANIZE_SCRIPT, "--dry-run", "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
+            env=python_env, capture_output=True, text=True, check=True,
+        )
+        assert "Would re-organize:" in dry.stdout
+
+    # Real run moves the file to the new folder and updates organized_media.
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], workspace["mapping"])
+    # Also exercise reading queue and mapping from state/paths.json when omitted on CLI.
+    real = subprocess.run(
+        [ORGANIZE_SCRIPT, "--state", workspace["state"]],
+        env=python_env, capture_output=True, text=True, check=True,
+    )
+    assert "Re-organized:" in real.stdout
+    assert (new_dir / fname).is_file()
+    assert not (workspace["queue"] / fname).exists()
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        row = db.execute("SELECT destination, organized_at FROM organized_media WHERE post_id = 'p1'").fetchone()
+    assert row[0] == str(new_dir / fname)
+    assert row[1] is not None
+
+
+def test_organize_reports_missing_root_once_upfront(workspace, python_env):
+    missing_root = workspace["tmp"] / "unmounted-drive"
+    workspace["mapping"].write_text(
+        f'root = {json.dumps(str(missing_root))}\n\n[subreddits]\norigami = "Art"\ngenerative = "Gen"\n',
+        encoding="utf-8",
+    )
+    # Seed an in-flight organized_media record (organized_at IS NULL) to verify unmounted root does not delete it.
+    fname = "r_origami u_alice posted-2026-11-17 id-p1 single downloaded-2026-12-24 image-1x1 Title.png"
+    _seed_archive_item(
+        workspace, "p1", "origami", fname,
+        organized_dest=missing_root / "Art" / fname,
+        organized_at=None,
+    )
+
+    # Even with an empty queue, a missing/unmounted root fails upfront and preserves pending move state.
+    res = subprocess.run(
+        [ORGANIZE_SCRIPT, "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res.returncode == 1
+    assert res.stderr.count("Configured root folder is missing or not mounted") == 1
+    assert "Skipped r/" not in res.stdout
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT destination, organized_at FROM organized_media WHERE post_id = 'p1'").fetchone() == (
+            str(missing_root / "Art" / fname), None,
+        )
+
+    # Corrupted paths.json fails cleanly instead of falling back to standard paths.
+    (workspace["state"] / "paths.json").write_text('{"inbox": ""}\n', encoding="utf-8")
+    bad = subprocess.run(
+        [ORGANIZE_SCRIPT, "--state", workspace["state"]],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert bad.returncode == 1
+    assert "Invalid installed path configuration" in bad.stderr
+

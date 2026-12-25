@@ -126,3 +126,31 @@ def test_install_cli_no_load(workspace, stub_tools):
     )
     assert res.returncode == 0, res.stderr + res.stdout
     assert (fake_home / "Library/LaunchAgents/local.reddit-saved-media.plist").is_file()
+    assert (workspace["state"] / "paths.json").is_file()
+
+
+def test_bootstrap_agent_retries_transient_failure(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    calls = []
+
+    def fake_run(cmd, capture_output=True, text=True):
+        calls.append(cmd)
+        rc = 5 if len(calls) < 3 else 0
+        return subprocess.CompletedProcess(cmd, rc, "", "Bootstrap failed: 5\n")
+
+    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod.time, "sleep", lambda _: None)
+    install_mod.bootstrap_agent("gui/501", tmp_path / "agent.plist", retries=5, initial_delay=0.01)
+    assert len(calls) == 3
+
+    # When retries are exhausted, captured launchctl diagnostics are printed before raising.
+    def always_fail(cmd, capture_output=True, text=True):
+        return subprocess.CompletedProcess(cmd, 5, "diag-out\n", "Bootstrap failed: 5: Input/output error\n")
+
+    monkeypatch.setattr(install_mod.subprocess, "run", always_fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        install_mod.bootstrap_agent("gui/501", tmp_path / "agent.plist", retries=2, initial_delay=0.01)
+    captured = capsys.readouterr()
+    assert "diag-out" in captured.out
+    assert "Bootstrap failed: 5: Input/output error" in captured.err

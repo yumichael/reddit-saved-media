@@ -54,6 +54,8 @@ def test_media_for_supported_kinds():
 
     empty = _post("t1", kind="multi_media", no_media=True)
     assert dl_mod.media_for(empty) == []
+    for removed_kind in ("gallery", "video", "gif"):
+        assert dl_mod.media_for(_post(f"rem_{removed_kind}", kind=removed_kind, no_media=True)) == []
 
     incomplete_gal = _post("g2", kind="gallery", gallery_size=2, sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}])
     with pytest.raises(ValueError, match="gallery or mixed-media"):
@@ -390,4 +392,93 @@ def test_rename_queued_returns_needs_review_on_invalid_mapping(workspace, stub_t
     assert res.returncode == 3
     assert "Could not update organizer subreddit mapping" in res.stdout
     assert any("u_alice" in p.name for p in workspace["queue"].iterdir())
+
+
+def test_imgur_removed_placeholder_is_rejected_and_external_links_reported(workspace, stub_tools, monkeypatch):
+    import hashlib
+
+    # Unit checks: exact SHA-256 placeholder bytes are rejected, while a legitimate 503-byte 161x81 PNG is accepted.
+    placeholder_bytes = b"\x89PNG\r\n\x1a\n" + b"P" * (503 - 8)
+    legit_bytes = b"\x89PNG\r\n\x1a\n" + b"L" * (503 - 8)
+    placeholder_path = workspace["tmp"] / "abc123.png"
+    legit_path = workspace["tmp"] / "valid123.png"
+    placeholder_path.write_bytes(placeholder_bytes)
+    legit_path.write_bytes(legit_bytes)
+    same_dims = {"byte_count": 503, "width": 161, "height": 81}
+    monkeypatch.setattr(
+        dl_mod,
+        "IMGUR_REMOVED_SHA256S",
+        frozenset({hashlib.sha256(placeholder_bytes).hexdigest()}),
+    )
+    assert dl_mod._is_imgur_removed_placeholder("https://i.imgur.com/abc123.png", placeholder_path, same_dims) is True
+    assert dl_mod._is_imgur_removed_placeholder("https://i.imgur.com/valid123.png", legit_path, same_dims) is False
+
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html([
+            make_post_html("lnk1", feed_index=1, post_type="link", content_href="https://example.com/article"),
+            make_post_html("img1", feed_index=2, post_type="image", content_href="https://i.imgur.com/dead123.png"),
+        ]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](STUB_IMGUR_REMOVED="1"),
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 75
+    assert "1 external link post(s) skipped" in res.stdout
+    assert "removed-image placeholder" in res.stdout
+    assert list(workspace["queue"].iterdir()) == []
+
+
+def test_download_uses_saved_paths_json_defaults(workspace, stub_tools):
+    import reddit_saved_config as config
+
+    custom_mapping = workspace["tmp"] / "custom-config" / "organize.toml"
+    custom_mapping.parent.mkdir()
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], custom_mapping)
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+
+    # Passing --queue matching the installed queue still uses the installed custom mapping.
+    res = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], "--queue", workspace["queue"], capture],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert len(list(workspace["queue"].iterdir())) == 1
+    assert custom_mapping.is_file()
+    assert not workspace["mapping"].exists()
+
+    # Corrupted paths.json fails cleanly instead of silently falling back to defaults.
+    (workspace["state"] / "paths.json").write_text("{broken json", encoding="utf-8")
+    bad = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], capture],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert bad.returncode == 1
+    assert "Invalid installed path configuration" in bad.stdout
+
+
+def test_download_does_not_create_shadow_parent_for_unmounted_paths_json_queue(workspace, stub_tools):
+    import reddit_saved_config as config
+
+    unmounted_queue = workspace["tmp"] / "unmounted-cloud" / "Media Queue"
+    config.save_configured_paths(workspace["state"], workspace["inbox"], unmounted_queue, workspace["mapping"])
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+
+    for extra_args in ([], ["--queue", unmounted_queue]):
+        res = subprocess.run(
+            [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], *extra_args, capture],
+            env=stub_tools["env"](), capture_output=True, text=True,
+        )
+        assert res.returncode == 1
+        assert "Queue is unavailable" in res.stdout
+        assert not unmounted_queue.parent.exists()
 

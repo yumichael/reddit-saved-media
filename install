@@ -11,8 +11,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
-from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_MEDIA_HOME, DEFAULT_QUEUE, DEFAULT_STATE, create_mapping
+from reddit_saved_config import (
+    DEFAULT_INBOX,
+    DEFAULT_MAPPING,
+    DEFAULT_MEDIA_HOME,
+    DEFAULT_QUEUE,
+    DEFAULT_STATE,
+    create_mapping,
+    save_configured_paths,
+)
 from reddit_saved_fs import atomic_write
 
 
@@ -20,7 +29,8 @@ ROOT = Path(__file__).resolve().parent
 LABEL = "local.reddit-saved-media"
 SCRIPTS = (
     "reddit-saved-links", "reddit-saved-download", "reddit-saved-schedule",
-    "reddit_saved_config.py", "reddit_saved_fs.py", "reddit_saved_metadata.py", "reddit_saved_backup.py",
+    "reddit_saved_config.py", "reddit_saved_fs.py",
+    "reddit_saved_metadata.py", "reddit_saved_backup.py",
 )
 LAUNCHCTL = "/bin/launchctl"
 
@@ -111,6 +121,7 @@ def install(state, inbox, queue, launchagents, load=True, mapping=None):
         for script in SCRIPTS:
             mode = 0o600 if script.endswith(".py") else 0o700
             atomic_write(scripts / script, (ROOT / script).read_bytes(), mode)
+        save_configured_paths(state, inbox, queue, mapping)
         atomic_write(plist, definition, 0o600)
 
         if load:
@@ -118,8 +129,26 @@ def install(state, inbox, queue, launchagents, load=True, mapping=None):
             if installed.returncode == 0:
                 subprocess.run([LAUNCHCTL, "bootout", service], check=True)
     if load:
-        subprocess.run([LAUNCHCTL, "bootstrap", domain, plist], check=True)
+        bootstrap_agent(domain, plist)
     return plist
+
+
+def bootstrap_agent(domain, plist, retries=5, initial_delay=0.2):
+    delay = initial_delay
+    for attempt in range(retries):
+        result = subprocess.run([LAUNCHCTL, "bootstrap", domain, plist], capture_output=True, text=True)
+        if result.returncode == 0:
+            return
+        if attempt == retries - 1:
+            if result.stdout:
+                sys.stdout.write(result.stdout)
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            raise subprocess.CalledProcessError(
+                result.returncode, [LAUNCHCTL, "bootstrap", domain, plist], result.stdout, result.stderr
+            )
+        time.sleep(delay)
+        delay *= 2
 
 
 def main():
