@@ -515,7 +515,8 @@ def main():
                         retry_needs_review = True
                         continue
                     items_by_index = {index: urls for index, urls in items}
-                    required_by_post[post_id] = set(items_by_index)
+                    if items_by_index and wanted_items <= items_by_index.keys():
+                        required_by_post[post_id] = set(items_by_index)
                     enriched = metadata.add_post_metadata(db, cached_post)
                     for idx in sorted(wanted_items):
                         if idx in items_by_index:
@@ -598,7 +599,7 @@ def main():
             with db:
                 db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
                     (post_id,) for post_id, items in required.items()
-                    if all((post_id, item) in completed for item in items)
+                    if items and all((post_id, item) in completed for item in items)
                 ))
             metadata.export_index(db, args.state)
             try:
