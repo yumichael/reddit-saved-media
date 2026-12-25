@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths, subreddit_key
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths
 from reddit_saved_fs import move_exclusive, preserve_creation_time, rename_exclusive
 import reddit_saved_metadata as metadata
 
@@ -38,7 +38,7 @@ def read_mapping(path):
     folders = {}
     invalid = {}
     for name, value in entries.items():
-        key = subreddit_key(name)
+        key = name.casefold()
         if key in folders:
             invalid[key] = "Duplicate subreddit mapping."
             continue
@@ -128,13 +128,13 @@ def recover_moves(db, queue, dry_run):
 
 
 def organize(db, queue, state, root, folders, invalid, dry_run):
+    if root is not None and not root.is_dir():
+        print(f"Configured root folder is missing or not mounted: {root}", file=sys.stderr)
+        return 1
     if not dry_run:
         metadata.create_tables(db)
         metadata.publish_renames(db, queue)
     blocked, previously_organized, issues = recover_moves(db, queue, dry_run)
-    root_unavailable = root is not None and not root.is_dir()
-    if root_unavailable:
-        print(f"Configured root folder is missing or not mounted: {root}", file=sys.stderr)
     archived = {
         filename: (post_id, item, details)
         for post_id, item, filename, details in db.execute(
@@ -164,17 +164,13 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
 
         try:
             details = json.loads(stored_details)
-            subreddit = subreddit_key(details["subreddit"])
+            subreddit = details["subreddit"].casefold()
             if subreddit in invalid:
                 skipped[subreddit] += 1
                 continue
             relative = folders.get(subreddit)
             if relative is None:
                 unmapped[subreddit] += 1
-                continue
-            if root_unavailable:
-                invalid[subreddit] = f"Configured root folder is unavailable: {root}"
-                skipped[subreddit] += 1
                 continue
             try:
                 target_folder = destination_folder(root, relative, queue)
@@ -209,13 +205,12 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
         metadata.export_index(db, state)
     for subreddit, count in sorted(unmapped.items()):
         print(f"Unmapped r/{subreddit}: {count} file(s)")
-    if not root_unavailable:
-        for subreddit, count in sorted(skipped.items()):
-            print(f"Skipped r/{subreddit}: {count} file(s). {invalid[subreddit]}")
+    for subreddit, count in sorted(skipped.items()):
+        print(f"Skipped r/{subreddit}: {count} file(s). {invalid[subreddit]}")
     action = "would move" if dry_run else "moved"
     print(f"{moved} {action}, {sum(unmapped.values())} unmapped, "
           f"{sum(skipped.values())} skipped invalid or unavailable destinations, {issues} issue(s).")
-    return int(bool(issues or (root_unavailable and skipped)))
+    return int(bool(issues))
 
 
 def main():
@@ -228,10 +223,10 @@ def main():
     if sys.platform != "darwin":
         parser.error("The organizer requires macOS.")
     state = args.state.expanduser().absolute()
-    saved_paths = configured_paths(state)
-    mapping = (args.mapping if args.mapping is not None else saved_paths["mapping"]).expanduser().absolute()
-    queue = (args.queue if args.queue is not None else saved_paths["queue"]).expanduser().absolute()
     try:
+        saved_paths = configured_paths(state)
+        mapping = (args.mapping if args.mapping is not None else saved_paths["mapping"]).expanduser().absolute()
+        queue = (args.queue if args.queue is not None else saved_paths["queue"]).expanduser().absolute()
         root, folders, invalid = read_mapping(mapping)
         archive = state / "archive.sqlite3"
         if not archive.is_file():

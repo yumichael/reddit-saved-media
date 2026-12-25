@@ -140,6 +140,10 @@ def bootstrap_agent(domain, plist, retries=5, initial_delay=0.2):
         if result.returncode == 0:
             return
         if attempt == retries - 1:
+            if result.stdout:
+                sys.stdout.write(result.stdout)
+            if result.stderr:
+                sys.stderr.write(result.stderr)
             raise subprocess.CalledProcessError(
                 result.returncode, [LAUNCHCTL, "bootstrap", domain, plist], result.stdout, result.stderr
             )

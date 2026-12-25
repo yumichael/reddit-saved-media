@@ -63,7 +63,7 @@ def _inspect_with_ffprobe(path, ffprobe, is_video):
     video_streams = [s for s in streams if s.get("codec_type") == "video"]
     primary = next(
         (s for s in video_streams if not (s.get("disposition") or {}).get("attached_pic")),
-        video_streams[0] if video_streams else None,
+        None if is_video else (video_streams[0] if video_streams else None),
     )
     info = {}
     if primary:
@@ -73,8 +73,9 @@ def _inspect_with_ffprobe(path, ffprobe, is_video):
                 width, height = height, width
             info["width"], info["height"] = width, height
     if is_video:
-        if primary:
-            info["has_audio"] = any(s.get("codec_type") == "audio" for s in streams)
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        if primary or has_audio:
+            info["has_audio"] = has_audio
         duration_raw = (payload.get("format") or {}).get("duration") or (primary.get("duration") if primary else None)
         if duration_raw is not None:
             try:
@@ -170,7 +171,8 @@ def _grapheme_clusters(text):
                 or 0xE0020 <= c <= 0xE007F
             ):
                 # Indic virama (canonical combining class 9) joins the following consonant into one conjunct.
-                if unicodedata.combining(ch) == 9 and i + 1 < length:
+                # Leave a following ZWJ for the joiner branch so virama+ZWJ+consonant stays one cluster.
+                if unicodedata.combining(ch) == 9 and i + 1 < length and text[i + 1] != "\u200d":
                     i += 2
                     continue
                 i += 1

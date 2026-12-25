@@ -79,11 +79,19 @@ def backup_state(state, backup, mapping):
 
     backup.mkdir(exist_ok=True)
     latest, previous = backup / LATEST, backup / PREVIOUS
-    old_manifest = read_manifest(latest)
-    if old_manifest and "organize.toml" in old_manifest["files"] and not mapping.is_file():
-        raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
     with tempfile.TemporaryDirectory(prefix="reddit-state-backup-") as directory:
-        staging = Path(directory)
+        work = Path(directory)
+        staging = work / "files"
+        staging.mkdir()
+        staged_previous = work / "previous.zip"
+        try:
+            shutil.copyfile(latest, staged_previous)
+        except OSError:
+            staged_previous = None
+        old_manifest = read_manifest(staged_previous) if staged_previous else None
+        if old_manifest and "organize.toml" in old_manifest["files"] and not mapping.is_file():
+            raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
+
         snapshot_archive(archive, staging / archive.name)
         inputs = {"cutoff.txt": cutoff, "picture-only-posts.txt": state / "picture-only-posts.txt",
                   "organize.toml": mapping, "paths.json": state / "paths.json"}
@@ -98,7 +106,7 @@ def backup_state(state, backup, mapping):
             return False
 
         manifest = {"created_at": datetime.now(timezone.utc).isoformat(), "files": files}
-        bundle = staging / LATEST
+        bundle = work / LATEST
         with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as output:
             for name in files:
                 output.write(staging / name, name)
@@ -106,6 +114,6 @@ def backup_state(state, backup, mapping):
         if read_manifest(bundle) != manifest:
             raise OSError("Could not verify the state backup ZIP.")
         if old_manifest:
-            publish(latest, previous)
+            publish(staged_previous, previous)
         publish(bundle, latest)
         return True

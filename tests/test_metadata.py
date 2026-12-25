@@ -183,7 +183,15 @@ def test_ffprobe_inspection_handles_rotation_attached_pic_and_image_fallback(tmp
         f"#!{sys.executable}\n"
         "import json, sys\n"
         "path = sys.argv[-1]\n"
-        "if path.endswith('.mp4'):\n"
+        "if path.endswith('cover-only.mp4'):\n"
+        "    print(json.dumps({\n"
+        "        'streams': [\n"
+        "            {'codec_type': 'video', 'width': 640, 'height': 360, 'disposition': {'attached_pic': 1}},\n"
+        "            {'codec_type': 'audio'},\n"
+        "        ],\n"
+        "        'format': {'duration': '4.5'},\n"
+        "    }))\n"
+        "elif path.endswith('.mp4'):\n"
         "    print(json.dumps({\n"
         "        'streams': [\n"
         "            {'codec_type': 'video', 'width': 640, 'height': 360, 'disposition': {'attached_pic': 1}},\n"
@@ -205,6 +213,14 @@ def test_ffprobe_inspection_handles_rotation_attached_pic_and_image_fallback(tmp
     assert vinfo["height"] == 1920
     assert vinfo["has_audio"] is True
     assert vinfo["duration_ms"] == 12345
+
+    # Video container whose only video stream is cover art must not record cover-art dimensions.
+    cover_only = tmp_path / "cover-only.mp4"
+    cover_only.write_bytes(b"mp4")
+    cinfo = metadata.inspect_file(cover_only, "video", str(ffmpeg))
+    assert "width" not in cinfo and "height" not in cinfo
+    assert cinfo["has_audio"] is True
+    assert cinfo["duration_ms"] == 4500
 
     # Unsupported image bytes for sips fall back to ffprobe.
     avif = tmp_path / "sample.avif"
@@ -239,14 +255,14 @@ def test_filename_truncation_respects_headroom_and_grapheme_boundaries():
     assert ri_count % 2 == 0
 
     # Short titles with trailing skin-tone modifiers, combining marks, conjuncts, or flags stay intact.
-    for short in ("Nice 👍🏽", "Hindi कि", "Conjunct क्ष", "Family 👨‍👩‍👧‍👦", "Flag 🇺🇸", "Scotland 🏴󠁧󠁢󠁳󠁣󠁴󠁿"):
+    for short in ("Nice 👍🏽", "Hindi कि", "Conjunct क्ष", "ZWJ conjunct क्\u200dष", "Family 👨‍👩‍👧‍👦", "Flag 🇺🇸", "Scotland 🏴󠁧󠁢󠁳󠁣󠁴󠁿"):
         short_name = metadata.filename_for(base | {"title": short}, ".jpg")
         assert short_name.endswith(f" {short}.jpg")
 
     # Truncating inside a ZWJ sequence, Indic conjunct, or subdivision flag drops the whole cluster cleanly.
     prefix_len = len(metadata.filename_for(base | {"title": "x"}, ".jpg").encode("utf-8")) - 1
     room = metadata.MAX_FILENAME_BYTES - prefix_len
-    for cluster in ("👨‍👩‍👧‍👦", "क्ष", "🏴󠁧󠁢󠁳󠁣󠁴󠁿"):
+    for cluster in ("👨‍👩‍👧‍👦", "क्ष", "क्\u200dष", "🏴󠁧󠁢󠁳󠁣󠁴󠁿"):
         pad = "a" * (room - len(cluster.encode("utf-8")) + 1)
         cut_name = metadata.filename_for(base | {"title": pad + cluster}, ".jpg")
         assert cut_name.endswith(f" {pad}.jpg")

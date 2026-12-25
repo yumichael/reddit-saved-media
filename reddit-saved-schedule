@@ -127,12 +127,16 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     args.state.mkdir(parents=True, exist_ok=True)
-    saved_paths = configured_paths(args.state)
+    try:
+        saved_paths = configured_paths(args.state)
+    except (OSError, ValueError) as error:
+        log(str(error))
+        return 1
     inbox = args.inbox if args.inbox is not None else saved_paths["inbox"]
     queue = args.queue if args.queue is not None else saved_paths["queue"]
     if args.mapping is not None:
         mapping = args.mapping
-    elif args.inbox is not None:
+    elif args.inbox is not None and args.inbox.expanduser().resolve() != saved_paths["inbox"].expanduser().resolve():
         mapping = args.inbox.parent / DEFAULT_MAPPING.name
     else:
         mapping = saved_paths["mapping"]

@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -28,6 +29,9 @@ YT_DLP = "yt-dlp"
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 PENDING = 75
 NEEDS_REVIEW = 3
+IMGUR_REMOVED_SHA256S = frozenset({
+    "9b5936f4006146e4e1e9025b474c02863c0b5614132ad40db4b925a10e8bfbb9",
+})
 
 
 class RateLimited(ValueError):
@@ -279,12 +283,9 @@ def _is_imgur_removed_placeholder(source_url, path, details):
         return False
     if path.name.lower() == "removed.png":
         return True
-    return (
-        path.suffix.lower() == ".png"
-        and details.get("byte_count") == 503
-        and details.get("width") == 161
-        and details.get("height") == 81
-    )
+    if path.suffix.lower() != ".png" or details.get("byte_count") != 503:
+        return False
+    return hashlib.sha256(path.read_bytes()).hexdigest() in IMGUR_REMOVED_SHA256S
 
 
 def read_media_plan(paths, cutoff=None):
@@ -392,18 +393,22 @@ def main():
         ready, unresolved, _ = plan_items(posts, complete_capture)
         return int(bool(unresolved))
 
-    saved_paths = configured_paths(args.state)
+    try:
+        saved_paths = configured_paths(args.state)
+    except (OSError, ValueError) as error:
+        note(str(error))
+        return 1
     queue = args.queue if args.queue is not None else saved_paths["queue"]
     if args.mapping is not None:
         mapping = args.mapping
-    elif args.queue is not None:
+    elif args.queue is not None and args.queue.expanduser().resolve() != saved_paths["queue"].expanduser().resolve():
         mapping = args.queue.parent / DEFAULT_MAPPING.name
     else:
         mapping = saved_paths["mapping"]
 
     os.umask(0o077)
     try:
-        queue.mkdir(parents=args.queue is not None and queue != DEFAULT_QUEUE, exist_ok=True)
+        queue.mkdir(parents=False, exist_ok=True)
     except OSError as error:
         note(f"Queue is unavailable: {error}")
         return 1

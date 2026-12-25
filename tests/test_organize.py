@@ -304,40 +304,33 @@ def test_organize_reports_missing_root_once_upfront(workspace, python_env):
         f'root = {json.dumps(str(missing_root))}\n\n[subreddits]\norigami = "Art"\ngenerative = "Gen"\n',
         encoding="utf-8",
     )
-    for pid, sub in (("p1", "origami"), ("p2", "generative")):
-        fname = f"r_{sub} u_alice posted-2026-11-17 id-{pid} single downloaded-2026-12-24 image-1x1 Title.png"
-        (workspace["queue"] / fname).write_bytes(PNG_1X1)
-        _seed_archive_item(workspace, pid, sub, fname)
+    # Seed an in-flight organized_media record (organized_at IS NULL) to verify unmounted root does not delete it.
+    fname = "r_origami u_alice posted-2026-11-17 id-p1 single downloaded-2026-12-24 image-1x1 Title.png"
+    _seed_archive_item(
+        workspace, "p1", "origami", fname,
+        organized_dest=missing_root / "Art" / fname,
+        organized_at=None,
+    )
 
+    # Even with an empty queue, a missing/unmounted root fails upfront and preserves pending move state.
     res = subprocess.run(
-        [ORGANIZE_SCRIPT, "--dry-run", "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
+        [ORGANIZE_SCRIPT, "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
         env=python_env, capture_output=True, text=True,
     )
     assert res.returncode == 1
     assert res.stderr.count("Configured root folder is missing or not mounted") == 1
     assert "Skipped r/" not in res.stdout
-
-
-def test_organize_and_sync_treat_legacy_profile_and_u_underscore_keys_equivalently(workspace, python_env):
-    dest_dir = workspace["root"] / "Creators"
-    dest_dir.mkdir(parents=True)
-    # Legacy mapping uses "u/creator"; newly stored archive metadata uses "u_creator".
-    workspace["mapping"].write_text(
-        f'root = {json.dumps(str(workspace["root"]))}\n\n[subreddits]\n"u/creator" = "Creators"\n',
-        encoding="utf-8",
-    )
-    fname = "r_u_creator u_creator posted-2026-11-17 id-p1 single downloaded-2026-12-24 image-1x1 Art.png"
-    (workspace["queue"] / fname).write_bytes(PNG_1X1)
-    _seed_archive_item(workspace, "p1", "u_creator", fname)
-
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
-        # sync_mapping recognizes "u/creator" as already covering "u_creator" (no duplicate key added).
-        assert config.sync_mapping(workspace["mapping"], db) is False
+        assert db.execute("SELECT destination, organized_at FROM organized_media WHERE post_id = 'p1'").fetchone() == (
+            str(missing_root / "Art" / fname), None,
+        )
 
-    res = subprocess.run(
-        [ORGANIZE_SCRIPT, "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
-        env=python_env, capture_output=True, text=True, check=True,
+    # Corrupted paths.json fails cleanly instead of falling back to standard paths.
+    (workspace["state"] / "paths.json").write_text('{"inbox": ""}\n', encoding="utf-8")
+    bad = subprocess.run(
+        [ORGANIZE_SCRIPT, "--state", workspace["state"]],
+        env=python_env, capture_output=True, text=True,
     )
-    assert "1 moved" in res.stdout
-    assert (dest_dir / fname).is_file()
+    assert bad.returncode == 1
+    assert "Invalid installed path configuration" in bad.stderr
 

@@ -241,18 +241,31 @@ def test_schedule_uses_paths_json_and_blocks_unmounted_queue_parent(workspace, s
     assert "Queue parent folder is unavailable" in blocked.stdout
     assert not unmounted_queue.parent.exists()
 
-    # Mounted queue loaded via state/paths.json succeeds without explicit --inbox/--queue/--mapping.
-    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], workspace["mapping"])
+    # Mounted queue with custom mapping loaded via state/paths.json works even when --inbox matches installed inbox.
+    custom_mapping = workspace["tmp"] / "custom-config" / "organize.toml"
+    custom_mapping.parent.mkdir()
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], custom_mapping)
     ok = subprocess.run(
-        [SCHEDULE_SCRIPT, "--state", workspace["state"]],
+        [SCHEDULE_SCRIPT, "--state", workspace["state"], "--inbox", workspace["inbox"]],
         env=stub_tools["env"](), capture_output=True, text=True,
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert (workspace["inbox"] / "Processed" / cap.name).is_file()
     assert len(list(workspace["queue"].iterdir())) == 1
+    assert custom_mapping.is_file()
+    assert not workspace["mapping"].exists()
+
+    # Corrupted paths.json fails cleanly instead of falling back to defaults.
+    (workspace["state"] / "paths.json").write_text("not-json", encoding="utf-8")
+    bad = subprocess.run(
+        [SCHEDULE_SCRIPT, "--state", workspace["state"]],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert bad.returncode == 1
+    assert "Invalid installed path configuration" in bad.stdout
 
 
-def test_backup_refuses_to_drop_missing_organize_toml(workspace):
+def test_backup_refuses_to_drop_missing_organize_toml_and_rotates_validated_copy(workspace, monkeypatch):
     import pytest
 
     db_path = workspace["state"] / "archive.sqlite3"
@@ -262,7 +275,23 @@ def test_backup_refuses_to_drop_missing_organize_toml(workspace):
     workspace["mapping"].write_text('root = ""\n[subreddits]\n', encoding="utf-8")
 
     assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
+    first_manifest = backup.read_manifest(workspace["backup"] / backup.LATEST)
+    assert first_manifest is not None
+
     workspace["mapping"].unlink()
     with pytest.raises(OSError, match="organizer mapping is unavailable"):
         backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"])
+
+    # If cloud sync corrupts latest mid-snapshot, previous still receives the validated staged copy.
+    workspace["mapping"].write_text('root = ""\n[subreddits]\norigami = "Art"\n', encoding="utf-8")
+    real_snapshot = backup.snapshot_archive
+
+    def corrupt_latest_during_snapshot(src, dst):
+        (workspace["backup"] / backup.LATEST).write_bytes(b"corrupted-by-sync")
+        return real_snapshot(src, dst)
+
+    monkeypatch.setattr(backup, "snapshot_archive", corrupt_latest_during_snapshot)
+    assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
+    assert backup.read_manifest(workspace["backup"] / backup.PREVIOUS) == first_manifest
+    assert backup.read_manifest(workspace["backup"] / backup.LATEST) is not None
 
