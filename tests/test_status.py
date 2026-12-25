@@ -72,18 +72,20 @@ def test_parse_post_id_and_picture_only_normalization(tmp_path):
     assert capture_mod.parse_post_id("https://example.com/comments/abc123/") is None
     assert capture_mod.parse_post_id("https://i.redd.it/abc123.png") is None
     assert capture_mod.parse_post_id("ftp://www.reddit.com/comments/abc123/") is None
+    assert capture_mod.parse_post_id("https://[reddit.com/") is None
 
     pic_file = tmp_path / "picture-only-posts.txt"
     pic_file.write_text(
         "# Comment line\n"
         "https://www.reddit.com/r/origami/comments/VID1/title/ # inline note\n"
         "t3_vid2  https://redd.it/vid3\n"
-        "https://example.com/not-reddit\n",
+        "https://example.com/not-reddit\n"
+        "https://[reddit.com/\n",
         encoding="utf-8",
     )
     ids, invalid = capture_mod.read_picture_only_ids(pic_file)
     assert ids == {"vid1", "vid2", "vid3"}
-    assert invalid == ["https://example.com/not-reddit"]
+    assert invalid == ["https://example.com/not-reddit", "https://[reddit.com/"]
 
 
 def test_status_reports_full_health_json_and_text_without_run_lock(workspace, python_env):
@@ -92,7 +94,11 @@ def test_status_reports_full_health_json_and_text_without_run_lock(workspace, py
     workspace["mapping"].write_text('root = ""\n[subreddits]\n', encoding="utf-8")
     (workspace["queue"] / "f1.png").write_bytes(PNG_1X1)
     (workspace["inbox"] / "reddit-saved-2026-12-25T10-00-00-000Z.json").write_text(
-        make_capture_json([make_post_data("p9", feed_index=0)]), encoding="utf-8"
+        make_capture_json([
+            make_post_data("p9", feed_index=0),
+            make_post_data("unres1", feed_index=1, title="Unresolved Gallery Title"),
+        ]),
+        encoding="utf-8",
     )
     (workspace["state"] / "backoff-until").write_text(f"{int(time.time()) + 600}\n", encoding="utf-8")
     (workspace["state"] / "picture-only-posts.txt").write_text(
@@ -131,6 +137,7 @@ def test_status_reports_full_health_json_and_text_without_run_lock(workspace, py
     assert len(data["archive"]["open_gaps"]) == 1
     assert data["archive"]["open_gaps"][0]["newer_title"] == "Newer Gap Post"
     assert len(data["archive"]["unresolved_posts"]) == 1
+    assert data["archive"]["unresolved_posts"][0]["title"] == "Unresolved Gallery Title"
     assert len(data["archive"]["failures"]) == 3
     assert len(data["archive"]["exhausted_failures"]) == 1
     assert data["picture_only"]["post_ids"] == ["vid1"]
@@ -138,9 +145,22 @@ def test_status_reports_full_health_json_and_text_without_run_lock(workspace, py
 
     assert "Top Crane" in res_text.stdout
     assert "Newer Gap Post" in res_text.stdout
+    assert "Unresolved Gallery Title" in res_text.stdout
     assert "EXHAUSTED" in res_text.stdout
     assert "Broken Video" in res_text.stdout
     assert "valid (" in res_text.stdout
+
+    # Out-of-range backoff timestamp (e.g. milliseconds) and empty anchor_ids='[]' are handled cleanly.
+    (workspace["state"] / "backoff-until").write_text("999999999999999999\n", encoding="utf-8")
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        db.execute("UPDATE coverage_state SET anchor_ids = '[]' WHERE id = 1")
+    res_edge = subprocess.run(
+        [STATUS_SCRIPT, "--state", workspace["state"], "--json"],
+        env=python_env, capture_output=True, text=True, check=True,
+    )
+    edge_data = json.loads(res_edge.stdout)
+    assert edge_data["backoff"]["invalid"] is True
+    assert edge_data["archive"]["coverage_state"]["anchor_count"] == 1
 
 
 def test_status_mutating_subcommands_manage_failures_unresolved_gaps_and_picture_only(workspace, python_env):

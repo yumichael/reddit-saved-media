@@ -15,6 +15,7 @@ import time
 
 import reddit_saved_backup as backup
 from reddit_saved_capture import (
+    parse_anchor_list,
     parse_post_id,
     read_picture_only_ids,
     write_picture_only_ids,
@@ -88,14 +89,14 @@ def _check_launchagent():
 
 def _inspect_backoff(state):
     path = state / "backoff-until"
-    if not path.is_file():
+    if not _safe_is_file(path):
         return {"active": False, "until": None, "remaining_seconds": 0, "invalid": False}
     try:
         until = int(path.read_text(encoding="ascii").strip())
-    except (OSError, ValueError):
+        remaining = max(0, int(until - time.time()))
+        until_iso = datetime.fromtimestamp(until, tz=timezone.utc).isoformat()
+    except (OSError, ValueError, OverflowError):
         return {"active": False, "until": None, "remaining_seconds": 0, "invalid": True}
-    remaining = max(0, int(until - time.time()))
-    until_iso = datetime.fromtimestamp(until, tz=timezone.utc).isoformat()
     return {
         "active": remaining > 0,
         "until": until_iso if remaining > 0 else None,
@@ -154,6 +155,37 @@ def _post_titles(db, tables, post_ids):
     return titles
 
 
+def _capture_titles_fallback(inbox, missing_ids):
+    remaining = set(missing_ids)
+    if not remaining or not _safe_is_dir(inbox):
+        return {}
+    found = {}
+    candidates = []
+    processed = inbox / "Processed"
+    if _safe_is_dir(processed):
+        candidates.extend(processed.glob("reddit-saved-*.json"))
+    candidates.extend(inbox.glob("reddit-saved-*.json"))
+    for path in sorted(candidates, key=lambda p: p.name, reverse=True):
+        if not remaining:
+            break
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        posts = payload.get("posts") if isinstance(payload, dict) else None
+        if not isinstance(posts, list):
+            continue
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            pid = post.get("post_id")
+            title = post.get("title")
+            if isinstance(pid, str) and pid in remaining and isinstance(title, str) and title.strip():
+                found[pid] = " ".join(title.split())
+                remaining.discard(pid)
+    return found
+
+
 def collect_status(state, inbox, queue, mapping):
     """Collect read-only pipeline health, coverage, queue, failure, and backup information."""
     inbox_exists = _safe_is_dir(inbox)
@@ -183,109 +215,115 @@ def collect_status(state, inbox, queue, mapping):
 
     if archive_exists:
         uri = f"{archive_path.resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            tables = _existing_tables(db)
-            if "media" in tables:
-                archive_info["published_media"] = db.execute(
-                    "SELECT COUNT(*) FROM media WHERE pending = 0"
-                ).fetchone()[0]
-                archive_info["pending_media"] = db.execute(
-                    "SELECT COUNT(*) FROM media WHERE pending != 0"
-                ).fetchone()[0]
-            if "organized_media" in tables:
-                archive_info["organized_media"] = db.execute(
-                    "SELECT COUNT(*) FROM organized_media WHERE organized_at IS NOT NULL"
-                ).fetchone()[0]
-                archive_info["pending_organize_moves"] = db.execute(
-                    "SELECT COUNT(*) FROM organized_media WHERE organized_at IS NULL"
-                ).fetchone()[0]
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.execute("BEGIN")
+            try:
+                tables = _existing_tables(db)
+                if "media" in tables:
+                    archive_info["published_media"] = db.execute(
+                        "SELECT COUNT(*) FROM media WHERE pending = 0"
+                    ).fetchone()[0]
+                    archive_info["pending_media"] = db.execute(
+                        "SELECT COUNT(*) FROM media WHERE pending != 0"
+                    ).fetchone()[0]
+                if "organized_media" in tables:
+                    archive_info["organized_media"] = db.execute(
+                        "SELECT COUNT(*) FROM organized_media WHERE organized_at IS NOT NULL"
+                    ).fetchone()[0]
+                    archive_info["pending_organize_moves"] = db.execute(
+                        "SELECT COUNT(*) FROM organized_media WHERE organized_at IS NULL"
+                    ).fetchone()[0]
 
-            raw_cov = None
-            if "coverage_state" in tables:
-                cols = {row[1] for row in db.execute("PRAGMA table_info(coverage_state)")}
-                if "anchor_ids" in cols:
-                    raw_cov = db.execute(
-                        "SELECT latest_top_post_id, captured_at, anchor_ids FROM coverage_state WHERE id = 1"
-                    ).fetchone()
-                else:
-                    row = db.execute(
-                        "SELECT latest_top_post_id, captured_at FROM coverage_state WHERE id = 1"
-                    ).fetchone()
-                    if row:
-                        raw_cov = (row[0], row[1], json.dumps([row[0]]))
+                raw_cov = None
+                if "coverage_state" in tables:
+                    cols = {row[1] for row in db.execute("PRAGMA table_info(coverage_state)")}
+                    if "anchor_ids" in cols:
+                        raw_cov = db.execute(
+                            "SELECT latest_top_post_id, captured_at, anchor_ids FROM coverage_state WHERE id = 1"
+                        ).fetchone()
+                    else:
+                        row = db.execute(
+                            "SELECT latest_top_post_id, captured_at FROM coverage_state WHERE id = 1"
+                        ).fetchone()
+                        if row:
+                            raw_cov = (row[0], row[1], json.dumps([row[0]]))
 
-            raw_gaps = (
-                db.execute(
-                    "SELECT newer_post_id, older_post_id, opened_at, source_capture, reason "
-                    "FROM coverage_gaps ORDER BY opened_at, newer_post_id, older_post_id"
-                ).fetchall()
-                if "coverage_gaps" in tables else []
-            )
-            raw_unresolved = (
-                db.execute(
-                    "SELECT post_id, reason FROM unresolved_posts ORDER BY post_id"
-                ).fetchall()
-                if "unresolved_posts" in tables else []
-            )
-            raw_failures = (
-                db.execute(
-                    "SELECT post_id, item, attempts FROM failures ORDER BY attempts DESC, post_id, item"
-                ).fetchall()
-                if "failures" in tables else []
-            )
+                raw_gaps = (
+                    db.execute(
+                        "SELECT newer_post_id, older_post_id, opened_at, source_capture, reason "
+                        "FROM coverage_gaps ORDER BY opened_at, newer_post_id, older_post_id"
+                    ).fetchall()
+                    if "coverage_gaps" in tables else []
+                )
+                raw_unresolved = (
+                    db.execute(
+                        "SELECT post_id, reason FROM unresolved_posts ORDER BY post_id"
+                    ).fetchall()
+                    if "unresolved_posts" in tables else []
+                )
+                raw_failures = (
+                    db.execute(
+                        "SELECT post_id, item, attempts FROM failures ORDER BY attempts DESC, post_id, item"
+                    ).fetchall()
+                    if "failures" in tables else []
+                )
 
-            needed_ids = []
-            if raw_cov:
-                needed_ids.append(raw_cov[0])
-            for newer_id, older_id, *_ in raw_gaps:
-                needed_ids.extend((newer_id, older_id))
-            needed_ids.extend(pid for pid, _ in raw_unresolved)
-            needed_ids.extend(pid for pid, _, _ in raw_failures)
-            titles = _post_titles(db, tables, needed_ids)
+                needed_ids = []
+                if raw_cov:
+                    needed_ids.append(raw_cov[0])
+                for newer_id, older_id, *_ in raw_gaps:
+                    needed_ids.extend((newer_id, older_id))
+                needed_ids.extend(pid for pid, _ in raw_unresolved)
+                needed_ids.extend(pid for pid, _, _ in raw_failures)
+                titles = _post_titles(db, tables, needed_ids)
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
 
-            if raw_cov:
-                top_id, cap_at, raw_anchors = raw_cov
-                try:
-                    anchors = json.loads(raw_anchors) if raw_anchors else [top_id]
-                except ValueError:
-                    anchors = [top_id]
-                archive_info["coverage_state"] = {
-                    "latest_top_post_id": top_id,
-                    "title": titles.get(top_id, ""),
-                    "permalink": _permalink(top_id),
-                    "captured_at": cap_at,
-                    "anchor_count": len(anchors),
-                }
-            for newer_id, older_id, opened_at, source_capture, reason in raw_gaps:
-                archive_info["open_gaps"].append({
-                    "newer_post_id": newer_id,
-                    "newer_title": titles.get(newer_id, ""),
-                    "newer_permalink": _permalink(newer_id),
-                    "older_post_id": older_id,
-                    "older_title": titles.get(older_id, ""),
-                    "older_permalink": _permalink(older_id),
-                    "opened_at": opened_at,
-                    "source_capture": source_capture,
-                    "reason": reason,
-                })
-            for post_id, reason in raw_unresolved:
-                archive_info["unresolved_posts"].append({
-                    "post_id": post_id,
-                    "title": titles.get(post_id, ""),
-                    "permalink": _permalink(post_id),
-                    "reason": reason,
-                })
-            for post_id, item, attempts in raw_failures:
-                entry = {
-                    "post_id": post_id,
-                    "item": item,
-                    "attempts": attempts,
-                    "title": titles.get(post_id, ""),
-                    "permalink": _permalink(post_id),
-                }
-                archive_info["failures"].append(entry)
-                if attempts >= 3:
-                    archive_info["exhausted_failures"].append(entry)
+        missing_title_ids = [pid for pid in needed_ids if pid not in titles]
+        if missing_title_ids:
+            titles.update(_capture_titles_fallback(inbox, missing_title_ids))
+
+        if raw_cov:
+            top_id, cap_at, raw_anchors = raw_cov
+            anchors = parse_anchor_list(raw_anchors, top_id)
+            archive_info["coverage_state"] = {
+                "latest_top_post_id": top_id,
+                "title": titles.get(top_id, ""),
+                "permalink": _permalink(top_id),
+                "captured_at": cap_at,
+                "anchor_count": len(anchors),
+            }
+        for newer_id, older_id, opened_at, source_capture, reason in raw_gaps:
+            archive_info["open_gaps"].append({
+                "newer_post_id": newer_id,
+                "newer_title": titles.get(newer_id, ""),
+                "newer_permalink": _permalink(newer_id),
+                "older_post_id": older_id,
+                "older_title": titles.get(older_id, ""),
+                "older_permalink": _permalink(older_id),
+                "opened_at": opened_at,
+                "source_capture": source_capture,
+                "reason": reason,
+            })
+        for post_id, reason in raw_unresolved:
+            archive_info["unresolved_posts"].append({
+                "post_id": post_id,
+                "title": titles.get(post_id, ""),
+                "permalink": _permalink(post_id),
+                "reason": reason,
+            })
+        for post_id, item, attempts in raw_failures:
+            entry = {
+                "post_id": post_id,
+                "item": item,
+                "attempts": attempts,
+                "title": titles.get(post_id, ""),
+                "permalink": _permalink(post_id),
+            }
+            archive_info["failures"].append(entry)
+            if attempts >= 3:
+                archive_info["exhausted_failures"].append(entry)
 
     backup_dir = inbox.parent / "Backup"
     return {

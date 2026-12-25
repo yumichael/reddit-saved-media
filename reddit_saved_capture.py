@@ -34,7 +34,10 @@ def parse_post_id(value):
         return None
     if match := POST_REF_RE.fullmatch(text):
         return match[1].lower()
-    url = urlsplit(text)
+    try:
+        url = urlsplit(text)
+    except ValueError:
+        return None
     if url.scheme not in {"", "http", "https"} or url.username or url.password:
         return None
     host = (url.hostname or "").lower()
@@ -354,7 +357,7 @@ def create_coverage_tables(db):
             db.execute("ALTER TABLE coverage_gaps ADD COLUMN older_anchors TEXT NOT NULL DEFAULT '[]'")
 
 
-def _parse_anchor_list(raw, fallback_id):
+def parse_anchor_list(raw, fallback_id):
     try:
         parsed = json.loads(raw) if raw else []
     except ValueError:
@@ -375,7 +378,7 @@ def get_coverage_state(db):
     if not row:
         return None
     latest_top, captured_at, raw_anchors = row
-    anchors = _parse_anchor_list(raw_anchors, latest_top)
+    anchors = parse_anchor_list(raw_anchors, latest_top)
     if anchors[0] != latest_top:
         anchors = (latest_top, *(a for a in anchors if a != latest_top))
     return latest_top, captured_at, anchors
@@ -473,7 +476,7 @@ def record_capture_coverage(db, capture):
 
     # Close existing gaps only on direct contiguous-run evidence from a clean capture at least as recent as opened_at.
     for newer_id, older_id, opened_at, source_capture, reason, raw_older_anchors in existing_rows:
-        older_anchors = _parse_anchor_list(raw_older_anchors, older_id)
+        older_anchors = parse_anchor_list(raw_older_anchors, older_id)
         resolved = False
         if capture.unidentified_count == 0 and capture.captured_at >= opened_at:
             for run in capture.contiguous_runs:
