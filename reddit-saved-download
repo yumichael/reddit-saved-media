@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
-from reddit_saved_capture import CaptureError, create_coverage_tables, load_captures
+from reddit_saved_capture import CaptureError, create_coverage_tables, load_captures, read_picture_only_ids
 from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_fs import atomic_write
 from reddit_saved_metadata import PublishError, publish_pending
@@ -456,7 +456,12 @@ def main():
             note("Still in the cooldown after a Reddit throttle response")
             return PENDING
         picture_only_file = args.state / "picture-only-posts.txt"
-        picture_only_ids = set(picture_only_file.read_text().split()) if picture_only_file.is_file() else set()
+        picture_only_ids, invalid_picture_only = read_picture_only_ids(picture_only_file)
+        if invalid_picture_only:
+            note(
+                f"Ignoring {len(invalid_picture_only)} unrecognized entry(s) in {picture_only_file.name}: "
+                + ", ".join(invalid_picture_only[:5])
+            )
         db = set_up_archive(args.state)
         publish_failed = False
         mapping_error = False

@@ -5,6 +5,9 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
+
+from reddit_saved_fs import atomic_write
 
 
 SCHEMA_VERSION = 1
@@ -12,8 +15,68 @@ CAPTURE_SOURCE = "reddit-saved"
 ANCHOR_WINDOW_SIZE = 10
 MAX_GALLERY_SIZE = 1000
 POST_ID_RE = re.compile(r"^[a-z0-9]+$")
+POST_REF_RE = re.compile(r"^(?:t3_)?([a-z0-9]+)$", re.IGNORECASE)
+POST_PATH_RE = re.compile(
+    r"^/(?:(?:r|u|user)/[A-Za-z0-9_-]+/)?(?:comments|gallery)/([a-z0-9]+)(?:/|$)",
+    re.IGNORECASE,
+)
+REDDIT_HOSTS = frozenset({"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com"})
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SOURCE_KINDS = frozenset({"image", "dash", "hls"})
+
+
+def parse_post_id(value):
+    """Extract a lowercase Reddit base-36 post ID from a bare ID, t3_ fullname, or Reddit URL."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if match := POST_REF_RE.fullmatch(text):
+        return match[1].lower()
+    url = urlsplit(text)
+    if url.scheme not in {"", "http", "https"} or url.username or url.password:
+        return None
+    host = (url.hostname or "").lower()
+    if host == "redd.it":
+        if match := POST_REF_RE.fullmatch(url.path.strip("/")):
+            return match[1].lower()
+        return None
+    if host and host not in REDDIT_HOSTS:
+        return None
+    if match := POST_PATH_RE.match(url.path):
+        return match[1].lower()
+    return None
+
+
+def read_picture_only_ids(path):
+    """Read picture-only-posts.txt, ignoring comments and normalizing IDs/URLs.
+
+    Returns (valid_ids_set, invalid_tokens_list).
+    """
+    path = Path(path)
+    if not path.is_file():
+        return set(), []
+    valid = set()
+    invalid = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for token in line.split():
+            post_id = parse_post_id(token)
+            if post_id:
+                valid.add(post_id)
+            else:
+                invalid.append(token)
+    return valid, invalid
+
+
+def write_picture_only_ids(path, post_ids):
+    """Atomically write sorted unique lowercase post IDs to picture-only-posts.txt."""
+    normalized = sorted({pid.lower() for pid in post_ids})
+    content = ("\n".join(normalized) + "\n") if normalized else ""
+    atomic_write(Path(path), content, 0o600)
 
 
 class CaptureError(ValueError):

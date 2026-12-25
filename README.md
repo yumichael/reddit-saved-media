@@ -85,6 +85,27 @@ Run these commands from the checkout when you want to organize the queue. The fi
 
 The organizer keeps each queue filename and filesystem creation date when moving the file. Sort by Date Created in Finder to browse by creation order. It reports unmapped subreddits, invalid or unavailable destination folders, and destination conflicts, shares the downloader's lock, and records organized paths in the archive and metadata export. Files already moved through Finder remain in the download archive.
 
+## Status, retries, and gap management
+
+Inspect LaunchAgent health, pending captures, backoff cooldowns, coverage state, open coverage gaps, unresolved posts, exhausted download failures, picture-only entries, and state backups without acquiring the exclusive run lock:
+
+```sh
+./reddit-saved-status
+./reddit-saved-status --json
+```
+
+Use subcommands to manage failures, unresolved posts, coverage gaps (for example, if an anchor post was permanently unsaved), and `picture-only-posts.txt` (accepts bare post IDs, `t3_` fullnames, or Reddit post URLs, and ignores `#` comments):
+
+```sh
+./reddit-saved-status retry-failures <post-id-or-url>
+./reddit-saved-status retry-failures --all
+./reddit-saved-status dismiss-unresolved <post-id-or-url>
+./reddit-saved-status dismiss-gap <newer-id> <older-id>
+./reddit-saved-status picture-only add <post-id-or-url>
+./reddit-saved-status picture-only remove <post-id-or-url>
+./reddit-saved-status picture-only list
+```
+
 ## Logs and local state
 
 The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log` (rotated to `run.log.1` above 5 MB). Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. Posts are downloaded from oldest-saved to newest-saved, regardless of media type, with gallery and mixed-media items in their original order. A retryable interruption or a batch with more work exits with status 75. A Reddit throttle response starts a cooldown before the next request.
