@@ -170,3 +170,70 @@ def test_publish_pending_reconciles_identical_file_and_rejects_different_file(tm
     assert (staging / conflict).is_file()
     assert db.execute("SELECT pending FROM media WHERE post_id = 'p2'").fetchone() == (1,)
     db.close()
+
+
+def test_ffprobe_inspection_handles_rotation_attached_pic_and_image_fallback(tmp_path):
+    import sys
+
+    ffprobe = tmp_path / "ffprobe"
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    ffmpeg.chmod(0o755)
+    ffprobe.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "path = sys.argv[-1]\n"
+        "if path.endswith('.mp4'):\n"
+        "    print(json.dumps({\n"
+        "        'streams': [\n"
+        "            {'codec_type': 'video', 'width': 640, 'height': 360, 'disposition': {'attached_pic': 1}},\n"
+        "            {'codec_type': 'video', 'width': 1920, 'height': 1080, 'side_data_list': [{'rotation': -90}]},\n"
+        "            {'codec_type': 'audio'},\n"
+        "        ],\n"
+        "        'format': {'duration': '12.345'},\n"
+        "    }))\n"
+        "else:\n"
+        "    print(json.dumps({'streams': [{'codec_type': 'video', 'width': 800, 'height': 600}]}))\n",
+        encoding="utf-8",
+    )
+    ffprobe.chmod(0o755)
+
+    vid = tmp_path / "vertical.mp4"
+    vid.write_bytes(b"mp4")
+    vinfo = metadata.inspect_file(vid, "video", str(ffmpeg))
+    assert vinfo["width"] == 1080
+    assert vinfo["height"] == 1920
+    assert vinfo["has_audio"] is True
+    assert vinfo["duration_ms"] == 12345
+
+    # Unsupported image bytes for sips fall back to ffprobe.
+    avif = tmp_path / "sample.avif"
+    avif.write_bytes(b"not-a-real-sips-image")
+    iinfo = metadata.inspect_file(avif, "image", str(ffmpeg))
+    assert iinfo["width"] == 800
+    assert iinfo["height"] == 600
+
+
+def test_filename_truncation_respects_headroom_and_grapheme_boundaries():
+    base = {
+        "post_id": "abc123",
+        "item": 0,
+        "gallery_size": None,
+        "subreddit": "origami",
+        "author": "alice",
+        "posted_at": "2026-11-17T00:00:00+00:00",
+        "downloaded_at": "2026-12-24T00:00:00+00:00",
+        "media_type": "image",
+        "width": 100,
+        "height": 100,
+    }
+    # Pad so truncation lands mid-flag and mid-ZWJ/skin-tone sequence.
+    long_title = "A" * 100 + "🇺🇸👨‍👩‍👧‍👦👍🏽" * 20
+    name = metadata.filename_for(base | {"title": long_title}, ".jpg")
+    assert len(name.encode("utf-8")) <= metadata.MAX_FILENAME_BYTES
+    stem = name[:-4]
+    assert not stem.endswith("\u200d")
+    assert not stem.endswith("\ufe0f")
+    # Even number of Regional Indicator symbols so no half-flag remains.
+    ri_count = sum(1 for ch in stem if 0x1F1E6 <= ord(ch) <= 0x1F1FF)
+    assert ri_count % 2 == 0

@@ -6,12 +6,45 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+from reddit_saved_fs import atomic_write
+
 
 DEFAULT_STATE = Path.home() / "Library/Application Support/Reddit Saved Media"
 DEFAULT_MEDIA_HOME = Path.home() / "gdrive" / "Reddit Saved Media"
 DEFAULT_INBOX = DEFAULT_MEDIA_HOME / "Captures"
 DEFAULT_QUEUE = DEFAULT_MEDIA_HOME / "Media Queue"
 DEFAULT_MAPPING = DEFAULT_MEDIA_HOME / "organize.toml"
+PATHS_FILE = "paths.json"
+
+
+def save_configured_paths(state, inbox, queue, mapping):
+    """Persist installed inbox, queue, and mapping paths in state/paths.json."""
+    payload = {
+        "inbox": str(inbox),
+        "queue": str(queue),
+        "mapping": str(mapping),
+    }
+    atomic_write(Path(state) / PATHS_FILE, json.dumps(payload, indent=2) + "\n", 0o600)
+
+
+def configured_paths(state=DEFAULT_STATE):
+    """Return configured inbox, queue, and mapping paths, falling back to defaults."""
+    defaults = {"inbox": DEFAULT_INBOX, "queue": DEFAULT_QUEUE, "mapping": DEFAULT_MAPPING}
+    path = Path(state) / PATHS_FILE
+    if not path.is_file():
+        return defaults
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return defaults
+    if not isinstance(raw, dict):
+        return defaults
+    result = dict(defaults)
+    for key in defaults:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = Path(value).expanduser()
+    return result
 
 
 def _format_subreddit_entry(name, destination=""):

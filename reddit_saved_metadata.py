@@ -3,6 +3,7 @@
 import filecmp
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import unicodedata
@@ -12,15 +13,88 @@ from pathlib import Path
 from reddit_saved_fs import move_exclusive, preserve_creation_time
 
 
+MAX_FILENAME_BYTES = 210
+
+
 class PublishError(OSError):
     """Raised when a staged media file cannot be published into the queue."""
+
+
+def _find_ffprobe(ffmpeg):
+    ffmpeg_path = Path(ffmpeg)
+    if ffmpeg_path.parent != Path("."):
+        sibling = ffmpeg_path.with_name("ffprobe")
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which("ffprobe")
+
+
+def _stream_rotation(stream):
+    for side_data in stream.get("side_data_list") or ():
+        if "rotation" in side_data:
+            try:
+                return int(round(float(side_data["rotation"])))
+            except (TypeError, ValueError):
+                pass
+    rotate_tag = (stream.get("tags") or {}).get("rotate")
+    if rotate_tag is not None:
+        try:
+            return int(round(float(rotate_tag)))
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def _inspect_with_ffprobe(path, ffprobe, is_video):
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return None
+    streams = payload.get("streams") or []
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    primary = next(
+        (s for s in video_streams if not (s.get("disposition") or {}).get("attached_pic")),
+        video_streams[0] if video_streams else None,
+    )
+    info = {}
+    if primary:
+        width, height = primary.get("width"), primary.get("height")
+        if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+            if abs(_stream_rotation(primary)) % 180 == 90:
+                width, height = height, width
+            info["width"], info["height"] = width, height
+    if is_video:
+        if primary:
+            info["has_audio"] = any(s.get("codec_type") == "audio" for s in streams)
+        duration_raw = (payload.get("format") or {}).get("duration") or (primary.get("duration") if primary else None)
+        if duration_raw is not None:
+            try:
+                info["duration_ms"] = round(1000 * float(duration_raw))
+            except (TypeError, ValueError):
+                pass
+    return info
 
 
 def inspect_file(path, post_kind, ffmpeg):
     kind = "gif" if path.suffix.lower() == ".gif" else "image"
     technical = {"media_type": kind, "byte_count": path.stat().st_size}
+    ffprobe = _find_ffprobe(ffmpeg)
     if post_kind == "video" or path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
         technical["media_type"] = "video"
+        if ffprobe:
+            probed = _inspect_with_ffprobe(path, ffprobe, is_video=True)
+            if probed:
+                technical.update(probed)
+                return technical
         try:
             result = subprocess.run(
                 [ffmpeg, "-hide_banner", "-nostdin", "-i", path],
@@ -43,11 +117,15 @@ def inspect_file(path, post_kind, ffmpeg):
                 ["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
                 capture_output=True, text=True, timeout=15,
             )
+            for key, label in (("width", "pixelWidth"), ("height", "pixelHeight")):
+                if match := re.search(rf"(?m)^\s*{label}: (\d+)\s*$", result.stdout):
+                    technical[key] = int(match[1])
         except (OSError, subprocess.TimeoutExpired):
-            return technical
-        for key, label in (("width", "pixelWidth"), ("height", "pixelHeight")):
-            if match := re.search(rf"(?m)^\s*{label}: (\d+)\s*$", result.stdout):
-                technical[key] = int(match[1])
+            pass
+        if ("width" not in technical or "height" not in technical) and ffprobe:
+            probed = _inspect_with_ffprobe(path, ffprobe, is_video=False)
+            if probed:
+                technical.update(probed)
     return technical
 
 
@@ -68,6 +146,32 @@ def describe_file(post, index, sources, path, ffmpeg, downloaded_at):
         "post_type": post["kind"],
         **technical,
     }
+
+
+def _truncate_title(title, max_bytes):
+    text = title.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    # Avoid leaving broken trailing combining marks, joiners, variation selectors, or skin-tone modifiers.
+    while text:
+        last = text[-1]
+        code = ord(last)
+        if (
+            unicodedata.category(last).startswith("M")
+            or last in {"\u200d", "\ufe0e", "\ufe0f"}
+            or 0x1F3FB <= code <= 0x1F3FF
+        ):
+            text = text[:-1]
+            continue
+        break
+    # Drop an unpaired trailing Regional Indicator (half of a flag emoji).
+    ri_count = 0
+    for ch in reversed(text):
+        if 0x1F1E6 <= ord(ch) <= 0x1F1FF:
+            ri_count += 1
+        else:
+            break
+    if ri_count % 2 == 1:
+        text = text[:-1]
+    return text.rstrip(". ")
 
 
 def filename_for(details, suffix):
@@ -96,8 +200,8 @@ def filename_for(details, suffix):
     fields = (subreddit_field, author_field, posted_field, post_id, position, f"downloaded-{downloaded}", media)
     # The seven metadata fields are space-free. Everything after them is title.
     prefix = " ".join(fields) + " "
-    room = max(0, 255 - len((prefix + suffix).encode("utf-8")))
-    title = title.encode("utf-8")[:room].decode("utf-8", errors="ignore").rstrip(". ") or "Untitled"
+    room = max(0, MAX_FILENAME_BYTES - len((prefix + suffix).encode("utf-8")))
+    title = _truncate_title(title, room) or "Untitled"
     return f"{prefix}{title}{suffix}"
 
 

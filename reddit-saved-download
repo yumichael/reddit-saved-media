@@ -18,11 +18,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
-from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_fs import atomic_write
 from reddit_saved_metadata import PublishError, publish_pending
+from reddit_saved_parser import read_media_plan as parse_media_plan
 
-LINKS = Path(__file__).resolve().with_name("reddit-saved-links")
 GALLERY_DL = "gallery-dl"
 YT_DLP = "yt-dlp"
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -257,6 +257,8 @@ def download_item(post, index, sources, db, staging, queue, picture_only):
         if len(files) != 1 or not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", files[0].suffix):
             raise ValueError("expected one completed media file")
         details = metadata.describe_file(post, index, sources, files[0], FFMPEG, datetime.now(timezone.utc))
+        if not video_source(sources[0]) and _is_imgur_removed_placeholder(sources[0], files[0], details):
+            raise ValueError("Imgur returned a removed-image placeholder")
         filename = metadata.filename_for(details, files[0].suffix.lower())
         pending = staging / filename
         files[0].rename(pending)
@@ -267,12 +269,21 @@ def download_item(post, index, sources, db, staging, queue, picture_only):
         publish_pending(db, staging, queue)
 
 
+def _is_imgur_removed_placeholder(source_url, path, details):
+    if urlsplit(source_url).hostname != "i.imgur.com":
+        return False
+    if path.name.lower() == "removed.png":
+        return True
+    return (
+        path.suffix.lower() == ".png"
+        and details.get("byte_count") == 503
+        and details.get("width") == 161
+        and details.get("height") == 81
+    )
+
+
 def read_media_plan(paths, cutoff=None):
-    command = [str(LINKS), "--media-plan"]
-    if cutoff:
-        command.extend(["--cutoff", cutoff])
-    result = subprocess.run([*command, "--", *map(str, paths)], stdout=subprocess.PIPE, text=True, check=True)
-    return [json.loads(line) for line in result.stdout.split("\n") if line]
+    return parse_media_plan(paths, cutoff=cutoff)
 
 
 def plan_items(posts, complete_capture, known_sources=None):
@@ -291,6 +302,7 @@ def plan_items(posts, complete_capture, known_sources=None):
     ready = []
     unresolved = {}
     resolved = {}
+    skipped_links = 0
     # Captures list the newest saved posts first; download in reverse post order.
     for post in reversed(posts):
         post = resolve_crosspost(post, by_id)
@@ -312,8 +324,11 @@ def plan_items(posts, complete_capture, known_sources=None):
                 continue
         if items or confirmed_empty(post):
             resolved[post["post_id"]] = post
+        elif post["kind"] == "link" and post["content_url"]:
+            skipped_links += 1
         ready.extend((post, index, urls) for index, urls in items)
-    note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata")
+    extra = f", {skipped_links} external link post(s) skipped" if skipped_links else ""
+    note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata{extra}")
     return ready, unresolved, resolved
 
 
@@ -349,9 +364,9 @@ def main():
         help="supplement post dates and authors from local HTML",
     )
     parser.add_argument("--dry-run", action="store_true", help="check source coverage without downloading")
-    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    parser.add_argument("--queue", type=Path, help="media queue folder; defaults to installed or standard queue")
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
-    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the queue parent")
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed mapping or the queue parent")
     parser.add_argument("--batch-size", type=int, default=100, help="maximum source items attempted per run")
     parser.add_argument("--interval", type=float, default=3, help="seconds between source items")
     args = parser.parse_args()
@@ -362,19 +377,28 @@ def main():
         posts = read_media_plan(args.html, args.cutoff)
         complete_capture = read_media_plan(args.html) if args.cutoff else posts
         supplemental = read_media_plan(args.metadata_html) if args.metadata_html else []
-    except subprocess.CalledProcessError as error:
-        return error.returncode
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     if args.dry_run:
         ready, unresolved, _ = plan_items(posts, complete_capture)
         return int(bool(unresolved))
 
+    saved_paths = configured_paths(args.state)
+    queue = args.queue if args.queue is not None else saved_paths["queue"]
+    if args.mapping is not None:
+        mapping = args.mapping
+    elif args.queue is not None:
+        mapping = args.queue.parent / DEFAULT_MAPPING.name
+    else:
+        mapping = saved_paths["mapping"]
+
     os.umask(0o077)
     try:
-        args.queue.mkdir(parents=args.queue != DEFAULT_QUEUE, exist_ok=True)
+        queue.mkdir(parents=queue != DEFAULT_QUEUE, exist_ok=True)
     except OSError as error:
         note(f"Queue is unavailable: {error}")
         return 1
-    mapping = args.mapping or args.queue.parent / DEFAULT_MAPPING.name
     staging = args.state / "staging"
     staging.mkdir(parents=True, exist_ok=True)
     downloaded = 0
@@ -399,8 +423,8 @@ def main():
         publish_failed = False
         mapping_error = False
         try:
-            publish_pending(db, staging, args.queue)
-            metadata.publish_renames(db, args.queue)
+            publish_pending(db, staging, queue)
+            metadata.publish_renames(db, queue)
             metadata.remember_posts(db, supplemental)
             metadata.remember_posts(db, posts)
             if not args.rename_queued:
@@ -420,7 +444,7 @@ def main():
                 ))
             ready = [(metadata.add_post_metadata(db, post), index, urls) for post, index, urls in ready]
             if args.rename_queued:
-                renamed = metadata.rename_queued(db, args.queue, ready, FFMPEG)
+                renamed = metadata.rename_queued(db, queue, ready, FFMPEG)
                 metadata.export_index(db, args.state)
                 try:
                     sync_mapping(mapping, db)
@@ -446,7 +470,7 @@ def main():
                     time.sleep(args.interval * random.uniform(1, 3))
                 attempts += 1
                 try:
-                    download_item(post, index, urls, db, staging, args.queue, post["post_id"] in picture_only_ids)
+                    download_item(post, index, urls, db, staging, queue, post["post_id"] in picture_only_ids)
                     downloaded += 1
                 except RateLimited as error:
                     atomic_write(backoff, f"{int(time.time() + 7200)}\n", 0o600)

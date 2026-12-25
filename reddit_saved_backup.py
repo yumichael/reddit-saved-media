@@ -80,6 +80,8 @@ def backup_state(state, backup, mapping):
     backup.mkdir(exist_ok=True)
     latest, previous = backup / LATEST, backup / PREVIOUS
     old_manifest = read_manifest(latest)
+    if old_manifest and "organize.toml" in old_manifest["files"] and not mapping.is_file():
+        raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
     with tempfile.TemporaryDirectory(prefix="reddit-state-backup-") as directory:
         staging = Path(directory)
         snapshot_archive(archive, staging / archive.name)
@@ -101,7 +103,7 @@ def backup_state(state, backup, mapping):
             output.writestr(MANIFEST, json.dumps(manifest, indent=2) + "\n")
         if read_manifest(bundle) != manifest:
             raise OSError("Could not verify the state backup ZIP.")
-        if old_manifest and read_manifest(latest) == old_manifest:
+        if old_manifest:
             publish(latest, previous)
         publish(bundle, latest)
         return True

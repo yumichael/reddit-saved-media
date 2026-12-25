@@ -1,93 +1,263 @@
 #!/usr/bin/env python3
-"""Process a new local Reddit Saved capture after a cutoff has been set."""
+"""Process new local Reddit Saved captures and historical backfills."""
 
 import argparse
 from contextlib import closing
 import fcntl
-import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
 from reddit_saved_backup import backup_state
+from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
+from reddit_saved_fs import atomic_write
 import reddit_saved_metadata as metadata
+from reddit_saved_parser import has_unexplained_gaps, post_reference, read_capture, starts_at_top
 
 
 TOOLS = Path(__file__).resolve().parent
 BACKFILL = "all-captured-posts"
 NEEDS_REVIEW = 3
 PENDING = 75
+MAX_LOG_BYTES = 5_000_000
 
 
 def log(message):
     print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}", flush=True)
 
 
-def process(inbox, state, queue, mapping):
+def rotate_log(log_path, max_bytes=MAX_LOG_BYTES):
+    """Rotate run.log to run.log.1 and truncate in place when it exceeds max_bytes."""
+    try:
+        if not log_path.is_file() or log_path.stat().st_size <= max_bytes:
+            return False
+        rotated = log_path.with_name(f"{log_path.name}.1")
+        with tempfile.NamedTemporaryFile(dir=log_path.parent, prefix=f".{rotated.name}-", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            shutil.copyfile(log_path, temp_path)
+            temp_path.replace(rotated)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        os.truncate(log_path, 0)
+        return True
+    except OSError:
+        return False
+
+
+def build_capture_chain(ordered_captures, cutoff_id):
+    """Select a continuous newest-first capture chain reaching cutoff_id and any superseded captures."""
+    newest = ordered_captures[0]
+    if not starts_at_top(newest):
+        first_index = newest.posts[0].feed_index
+        raise ValueError(
+            f"{newest.path.name} starts at feed position {first_index}; start from the top of Saved."
+        )
+
+    chain = [newest]
+    slices = []
+    used = {newest.path}
+    current_order_idx = 0
+
+    while True:
+        current = chain[-1]
+        ids = [post.post_id for post in current.posts]
+        start = 0 if len(chain) == 1 else slices[-1][1]
+        if cutoff_id in ids[start:]:
+            cutoff_pos = ids.index(cutoff_id, start)
+            slices.append((current, current.posts[start:cutoff_pos + 1]))
+            break
+
+        # Find the newest remaining older capture that overlaps current from start onward.
+        current_tail_set = set(ids[start:])
+        next_match = None
+        for cand_order_idx in range(current_order_idx + 1, len(ordered_captures)):
+            candidate = ordered_captures[cand_order_idx]
+            if candidate.path in used:
+                continue
+            cand_ids = [post.post_id for post in candidate.posts]
+            overlap_idx = next((i for i, pid in enumerate(cand_ids) if pid in current_tail_set), None)
+            if overlap_idx is not None:
+                overlap_id = cand_ids[overlap_idx]
+                next_match = (cand_order_idx, candidate, overlap_id, overlap_idx)
+                break
+
+        if next_match is None:
+            raise ValueError(
+                f"Cutoff post {cutoff_id} is absent or pending captures do not overlap continuously."
+            )
+
+        cand_order_idx, candidate, overlap_id, cand_overlap_idx = next_match
+        overlap_pos = ids.index(overlap_id, start)
+        slices.append((current, current.posts[start:overlap_pos + 1]))
+        # Temporarily store candidate's starting index so the next iteration slices from overlap.
+        slices.append((None, cand_overlap_idx))
+        chain.append(candidate)
+        used.add(candidate.path)
+        current_order_idx = cand_order_idx
+
+    file_slices = [(cap, posts) for cap, posts in slices if cap is not None]
+    for cap, posts in file_slices:
+        if has_unexplained_gaps(posts, cap.skipped_indices):
+            raise ValueError(f"{cap.path.name} has gaps before the cutoff. Kept the existing cutoff.")
+
+    superseded = [cap for cap in ordered_captures if cap.path not in used]
+    return chain, superseded
+
+
+def _move_unique(source, target_dir):
+    target_dir.mkdir(parents=True, exist_ok=True)
+    destination = target_dir / source.name
+    if destination.exists():
+        raise FileExistsError(f"Processed filename already exists: {destination}")
+    source.rename(destination)
+
+
+def process_inbox(inbox, state, queue, mapping):
     cutoff_file = state / "cutoff.txt"
-    if not cutoff_file.is_file() or not (cutoff := cutoff_file.read_text(encoding="utf-8").strip()):
-        return 0
+    cutoff = cutoff_file.read_text(encoding="utf-8").strip() if cutoff_file.is_file() else ""
     processed = inbox / "Processed"
     # Recognize captures completed by earlier installations as well.
-    last_processed = max((path.name for folder in (processed, state / "processed")
-                          for path in folder.glob("reddit-saved-*.html")), default="")
+    last_processed = max(
+        (path.name for folder in (processed, state / "processed")
+         for path in folder.glob("reddit-saved-*.html")),
+        default="",
+    )
     captures = sorted(path for path in inbox.glob("reddit-saved-*.html") if path.name > last_processed)
+    if not cutoff:
+        if captures:
+            log(f"Waiting for initial cutoff in cutoff.txt; {len(captures)} capture(s) pending in {inbox}.")
+        return 0
     if not captures:
         return 0
 
     backfill = cutoff == BACKFILL
-    snapshot = captures[0] if backfill else captures[-1]
-    plan = subprocess.run(
-        [TOOLS / "reddit-saved-links", "--media-plan", snapshot],
-        text=True, stdout=subprocess.PIPE,
-    )
-    if plan.returncode:
-        return plan.returncode
-    posts = [json.loads(line) for line in plan.stdout.split("\n") if line]
+    if backfill:
+        snapshot = captures[0]
+        try:
+            parsed = read_capture(snapshot)
+        except (OSError, ValueError) as error:
+            log(f"Could not read {snapshot.name}: {error}")
+            return 1
+        result = subprocess.run([
+            TOOLS / "reddit-saved-download", "--all", "--state", state,
+            "--queue", queue, "--mapping", mapping, snapshot,
+        ])
+        if result.returncode not in (0, NEEDS_REVIEW):
+            return result.returncode
+        if has_unexplained_gaps(parsed.posts, parsed.skipped_indices):
+            log(f"{snapshot.name} has gaps in the feed indices.")
+        if result.returncode == NEEDS_REVIEW:
+            log(f"{snapshot.name}: some posts or source items need review. See the preceding log entries.")
+        if (processed / snapshot.name).exists():
+            log(f"Processed filename already exists: {snapshot.name}")
+            return 1
+        top_id = parsed.posts[0].post_id
+        atomic_write(cutoff_file, top_id + "\n", 0o600)
+        try:
+            _move_unique(snapshot, processed)
+        except OSError as error:
+            log(str(error))
+            return 1
+        log(f"Processed {snapshot.name}. Updated cutoff to {top_id}.")
+        return 0
 
-    selection = ["--all"] if backfill else ["--cutoff", cutoff]
+    cutoff_id, _ = post_reference(cutoff)
+    if not cutoff_id:
+        log(f"Invalid cutoff value in cutoff.txt: {cutoff}")
+        return 1
+
+    ordered = []
+    for path in reversed(captures):
+        try:
+            ordered.append(read_capture(path))
+        except (OSError, ValueError) as error:
+            log(f"Could not read {path.name}: {error}")
+            return 1
+
+    try:
+        chain, superseded = build_capture_chain(ordered, cutoff_id)
+    except ValueError as error:
+        log(str(error))
+        return 1
+
+    chain_paths = [cap.path for cap in chain]
     result = subprocess.run([
-        TOOLS / "reddit-saved-download", *selection, "--state", state,
-        "--queue", queue, "--mapping", mapping, snapshot,
+        TOOLS / "reddit-saved-download", "--cutoff", cutoff, "--state", state,
+        "--queue", queue, "--mapping", mapping, *chain_paths,
     ])
     if result.returncode not in (0, NEEDS_REVIEW):
         return result.returncode
-
-    if backfill:
-        indices = [post["feed_index"] for post in posts]
-    else:
-        list_check = subprocess.run(
-            [TOOLS / "reddit-saved-links", "--cutoff", cutoff, "--media-plan", snapshot],
-            text=True, stdout=subprocess.PIPE,
-        )
-        if list_check.returncode:
-            return list_check.returncode
-        selected = [json.loads(line) for line in list_check.stdout.split("\n") if line]
-        indices = [post["feed_index"] for post in posts[:len(selected) + 1]]
-    if indices and all(isinstance(index, int) for index in indices):
-        if indices != list(range(indices[0], indices[0] + len(indices))):
-            if not backfill:
-                log(f"{snapshot.name} has gaps before the cutoff. Kept the existing cutoff.")
-                return 1
-            log(f"{snapshot.name} has gaps in the feed indices.")
     if result.returncode == NEEDS_REVIEW:
-        log(f"{snapshot.name}: some posts or source items need review. See the preceding log entries.")
+        names = ", ".join(path.name for path in chain_paths)
+        log(f"{names}: some posts or source items need review. See the preceding log entries.")
 
-    processed.mkdir(exist_ok=True)
-    destination = processed / snapshot.name
-    if destination.exists():
-        log(f"Processed filename already exists: {snapshot.name}")
-        return 1
-    next_cutoff = state / ".cutoff-next"
-    next_cutoff.write_text(posts[0]["post_id"] + "\n", encoding="utf-8")
-    next_cutoff.replace(cutoff_file)
-    snapshot.rename(destination)
-    log(f"Processed {snapshot.name}. Updated cutoff to {posts[0]['post_id']}.")
+    # Verify destination paths before updating cutoff or moving files.
+    for cap in chain:
+        if (processed / cap.path.name).exists():
+            log(f"Processed filename already exists: {cap.path.name}")
+            return 1
+    superseded_dir = processed / "Superseded"
+    for cap in superseded:
+        if (superseded_dir / cap.path.name).exists():
+            log(f"Superseded filename already exists: {cap.path.name}")
+            return 1
+
+    top_id = chain[0].posts[0].post_id
+    atomic_write(cutoff_file, top_id + "\n", 0o600)
+    for cap in chain:
+        _move_unique(cap.path, processed)
+    for cap in superseded:
+        _move_unique(cap.path, superseded_dir)
+
+    names = ", ".join(path.name for path in chain_paths)
+    extra = f" Archived {len(superseded)} superseded capture(s)." if superseded else ""
+    log(f"Processed {names}. Updated cutoff to {top_id}.{extra}")
     return 0
+
+
+def process_backfill(inbox, state, queue, mapping):
+    """Process out-of-order historical captures in Captures/Backfill without changing cutoff.txt."""
+    backfill_dir = inbox / "Backfill"
+    if not backfill_dir.is_dir():
+        return 0
+    pending = sorted(backfill_dir.glob("reddit-saved-*.html"))
+    if not pending:
+        return 0
+    processed_dir = backfill_dir / "Processed"
+    for snapshot in pending:
+        try:
+            read_capture(snapshot)
+        except (OSError, ValueError) as error:
+            log(f"Could not read backfill {snapshot.name}: {error}")
+            return 1
+        result = subprocess.run([
+            TOOLS / "reddit-saved-download", "--all", "--state", state,
+            "--queue", queue, "--mapping", mapping, snapshot,
+        ])
+        if result.returncode not in (0, NEEDS_REVIEW):
+            return result.returncode
+        if result.returncode == NEEDS_REVIEW:
+            log(f"Backfill {snapshot.name}: some posts or source items need review. See the preceding log entries.")
+        try:
+            _move_unique(snapshot, processed_dir)
+        except OSError as error:
+            log(str(error))
+            return 1
+        log(f"Processed historical backfill {snapshot.name}. Kept existing cutoff.")
+    return 0
+
+
+def process(inbox, state, queue, mapping):
+    status = process_inbox(inbox, state, queue, mapping)
+    if status != 0:
+        return status
+    return process_backfill(inbox, state, queue, mapping)
 
 
 def main():
@@ -104,6 +274,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
+        rotate_log(args.state / "run.log")
         mapping = args.mapping or args.inbox.parent / DEFAULT_MAPPING.name
         status = process(args.inbox, args.state, args.queue, mapping)
         if status in (0, PENDING):

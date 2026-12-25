@@ -196,3 +196,148 @@ def test_schedule_idle_run_refreshes_exports_when_db_only_recovery_finalizes_row
     with zipfile.ZipFile(workspace["backup"] / backup.LATEST) as zf:
         assert 'generative = ""' in zf.read("organize.toml").decode("utf-8")
 
+
+def test_schedule_chains_multi_range_captures_and_archives_superseded(workspace, stub_tools):
+    (workspace["state"] / "cutoff.txt").write_text("p3\n", encoding="utf-8")
+    # Older capture covers p2..p3; newer capture covers p1..p2 (overlapping at p2).
+    cap_old = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    cap_new = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    cap_old.write_text(
+        make_capture_html([make_post_html("p2", feed_index=1), make_post_html("p3", feed_index=2)]),
+        encoding="utf-8",
+    )
+    cap_new.write_text(
+        make_capture_html([make_post_html("p1", feed_index=1), make_post_html("p2", feed_index=2)]),
+        encoding="utf-8",
+    )
+
+    cmd = [
+        SCHEDULE_SCRIPT,
+        "--inbox", workspace["inbox"],
+        "--state", workspace["state"],
+        "--queue", workspace["queue"],
+        "--mapping", workspace["mapping"],
+    ]
+    res = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p1"
+    assert (workspace["inbox"] / "Processed" / cap_old.name).is_file()
+    assert (workspace["inbox"] / "Processed" / cap_new.name).is_file()
+    queued = [p.name for p in workspace["queue"].iterdir()]
+    assert any("id-p1" in n for n in queued) and any("id-p2" in n for n in queued)
+
+    # Now drop a redundant older capture + a newer complete capture covering p0..p1.
+    cap_sup = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.html"
+    cap_full = workspace["inbox"] / "reddit-saved-2026-12-24T15-00-00-000Z.html"
+    cap_sup.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    cap_full.write_text(
+        make_capture_html([make_post_html("p0", feed_index=1), make_post_html("p1", feed_index=2)]),
+        encoding="utf-8",
+    )
+    res2 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p0"
+    assert (workspace["inbox"] / "Processed" / cap_full.name).is_file()
+    assert (workspace["inbox"] / "Processed" / "Superseded" / cap_sup.name).is_file()
+
+
+def test_schedule_allows_skipped_indices_and_rejects_disjoint_chain(workspace, stub_tools):
+    (workspace["state"] / "cutoff.txt").write_text("p3\n", encoding="utf-8")
+    # Post at index 1 and 3 with index 2 explicitly recorded as skipped (e.g. saved comment / ad).
+    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    cap.write_text(
+        make_capture_html(
+            [make_post_html("p1", feed_index=1), make_post_html("p3", feed_index=3)],
+            skipped_indices=(2,),
+        ),
+        encoding="utf-8",
+    )
+    cmd = [
+        SCHEDULE_SCRIPT,
+        "--inbox", workspace["inbox"],
+        "--state", workspace["state"],
+        "--queue", workspace["queue"],
+        "--mapping", workspace["mapping"],
+    ]
+    res = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p1"
+
+    # Disjoint captures (no overlap between cap_a and cap_b) fail without changing cutoff.
+    cap_a = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    cap_b = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.html"
+    cap_a.write_text(make_capture_html([make_post_html("p0b", feed_index=1), make_post_html("p1", feed_index=2)]), encoding="utf-8")
+    cap_b.write_text(make_capture_html([make_post_html("p0a", feed_index=1)]), encoding="utf-8")
+    res2 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res2.returncode == 1
+    assert "do not overlap continuously" in res2.stdout
+    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p1"
+
+
+def test_schedule_historical_backfill_folder_preserves_cutoff(workspace, stub_tools):
+    (workspace["state"] / "cutoff.txt").write_text("top1\n", encoding="utf-8")
+    backfill_dir = workspace["inbox"] / "Backfill"
+    backfill_dir.mkdir()
+    old_capture = backfill_dir / "reddit-saved-2026-12-24T18-00-00-000Z.html"
+    # Starts at feed position 500 and does not contain top1.
+    old_capture.write_text(
+        make_capture_html([make_post_html("hist500", feed_index=500)]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "top1"
+    assert (backfill_dir / "Processed" / old_capture.name).is_file()
+    assert not (workspace["inbox"] / "Processed" / old_capture.name).exists()
+    assert any("id-hist500" in p.name for p in workspace["queue"].iterdir())
+
+
+def test_schedule_logs_when_cutoff_unset_and_rotates_large_log(workspace, stub_tools):
+    from tests.helpers import load_script
+
+    sched_mod = load_script("reddit-saved-schedule")
+    run_log = workspace["state"] / "run.log"
+    run_log.write_bytes(b"x" * 200)
+    assert sched_mod.rotate_log(run_log, max_bytes=100) is True
+    assert run_log.stat().st_size == 0
+    assert (workspace["state"] / "run.log.1").stat().st_size == 200
+
+    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    cap.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0
+    assert "Waiting for initial cutoff" in res.stdout
+
+
+def test_backup_refuses_to_drop_missing_organize_toml(workspace):
+    import pytest
+
+    db_path = workspace["state"] / "archive.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (post_id, item))")
+    (workspace["state"] / "cutoff.txt").write_text("p1\n", encoding="utf-8")
+    workspace["mapping"].write_text('root = ""\n[subreddits]\n', encoding="utf-8")
+
+    assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
+    workspace["mapping"].unlink()
+    with pytest.raises(OSError, match="organizer mapping is unavailable"):
+        backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"])
+

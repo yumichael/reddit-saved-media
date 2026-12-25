@@ -99,3 +99,25 @@ def test_multi_file_stitching_and_filename_timestamp_fallback(tmp_path, python_e
     posts = [json.loads(line) for line in result.stdout.splitlines()]
     assert [p["post_id"] for p in posts] == ["p1", "p2"]
     assert posts[0]["captured_at"] == "2026-12-24T13:00:00.500000+00:00"
+
+
+def test_user_profile_subreddit_and_skipped_top_indices(tmp_path, python_env):
+    capture = tmp_path / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html(
+            [
+                make_post_html("p2", feed_index=2, subreddit="u/creator_one"),
+                make_post_html("p4", feed_index=4, subreddit="origami"),
+            ],
+            skipped_indices=(1, 3),
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [LINKS_SCRIPT, "--cutoff", "p4", "--media-plan", capture],
+        env=python_env, capture_output=True, text=True, check=True,
+    )
+    posts = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [p["post_id"] for p in posts] == ["p2"]
+    assert posts[0]["subreddit"] == "u_creator_one"
+    assert "(0 gap(s))" in result.stderr

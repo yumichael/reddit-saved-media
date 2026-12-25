@@ -391,3 +391,44 @@ def test_rename_queued_returns_needs_review_on_invalid_mapping(workspace, stub_t
     assert "Could not update organizer subreddit mapping" in res.stdout
     assert any("u_alice" in p.name for p in workspace["queue"].iterdir())
 
+
+def test_imgur_removed_placeholder_is_rejected_and_external_links_reported(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html([
+            make_post_html("lnk1", feed_index=1, post_type="link", content_href="https://example.com/article"),
+            make_post_html("img1", feed_index=2, post_type="image", content_href="https://i.imgur.com/dead123.png"),
+        ]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](STUB_IMGUR_REMOVED="1"),
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 75
+    assert "1 external link post(s) skipped" in res.stdout
+    assert "removed-image placeholder" in res.stdout
+    assert list(workspace["queue"].iterdir()) == []
+
+
+def test_download_uses_saved_paths_json_defaults(workspace, stub_tools):
+    import reddit_saved_config as config
+
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], workspace["mapping"])
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+
+    # Omit --queue and --mapping; both should resolve from state/paths.json.
+    res = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], capture],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert len(list(workspace["queue"].iterdir())) == 1
+    assert workspace["mapping"].is_file()
+
