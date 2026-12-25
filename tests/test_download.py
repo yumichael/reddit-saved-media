@@ -314,7 +314,12 @@ def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(
         ]),
         encoding="utf-8",
     )
-    (workspace["state"] / "picture-only-posts.txt").write_text("pic1\n", encoding="utf-8")
+    (workspace["state"] / "picture-only-posts.txt").write_text(
+        "# Use URL form and comment to verify picture-only normalization\n"
+        "https://www.reddit.com/r/origami/comments/PIC1/silent_video/ # inline comment\n"
+        "https://example.com/bad-entry\n",
+        encoding="utf-8",
+    )
 
     res = subprocess.run(
         [
@@ -325,6 +330,7 @@ def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(
         env=stub_tools["env"](), capture_output=True, text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+    assert "Ignoring 1 unrecognized entry(s) in picture-only-posts.txt" in res.stdout
 
     queued = {p.name.split(" ", 7)[3]: p.name for p in workspace["queue"].iterdir()}
     assert "audio1" in queued["id-xp1"]

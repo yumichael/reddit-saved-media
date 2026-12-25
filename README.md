@@ -85,6 +85,34 @@ Run these commands from the checkout when you want to organize the queue. The fi
 
 The organizer keeps each queue filename and filesystem creation date when moving the file. Sort by Date Created in Finder to browse by creation order. It reports unmapped subreddits, invalid or unavailable destination folders, and destination conflicts, shares the downloader's lock, and records organized paths in the archive and metadata export. Files already moved through Finder remain in the download archive.
 
+## Status, retries, and gap management
+
+Run `./reddit-saved-status` from the checkout to inspect pipeline health without acquiring the exclusive run lock (so it is safe to run while a scheduled download or organize job is active). It reads `archive.sqlite3` in a single read-only SQLite transaction and reports LaunchAgent status, configured inbox/queue/mapping paths, pending captures, active throttle backoff, published/staged/organized counts, `coverage_state` (latest top post and anchor window size), open `coverage_gaps`, `unresolved_posts`, `failures`, `picture-only-posts.txt` status, and latest state backup validity. Post titles are loaded from cached archive metadata and fall back to JSON captures in `Captures` and `Captures/Processed` when a post was never resolved. Pass `--json` for machine-readable output.
+
+```sh
+./reddit-saved-status
+./reddit-saved-status --json
+```
+
+All mutating subcommands acquire `run.lock` non-blocking (exiting with status `75` if a download or organize run is active), validate every requested target before writing anything (all-or-nothing), and accept bare post IDs (`abc123`), `t3_` fullnames (`t3_abc123`), or full Reddit post, gallery, or `redd.it` URLs. Because these subcommands operate only on `--state`, they remain usable even if `paths.json` is missing or invalid.
+
+- **Retry failed downloads (`retry-failures`):** Each failed media item automatically retries up to 3 attempts across scheduled runs. Once an item reaches `3/3` (`EXHAUSTED`), its capture moves to `Captures/Processed` so one broken item does not block newer captures. Running `retry-failures` resets `attempts` to `0` while keeping the row visible in status as `queued for retry (0/3)`. The next scheduled run (or `./reddit-saved-download --retry-failures`) retries queued items directly from cached `resolved_sources` under the normal batch budget and backoff rules without re-processing archived captures or modifying `coverage_state`, and removes the failure row once the item downloads. Pass `--item N` with a single post ID to retry one specific gallery item.
+- **Dismiss unresolved posts (`dismiss-unresolved`):** Removes rows from `unresolved_posts` when a post's source media can no longer be recovered (for example, deleted or private posts) so it stops appearing in status.
+- **Dismiss coverage gaps (`dismiss-gap`):** Removes an open `(newer_post_id, older_post_id)` pair from `coverage_gaps` when you have verified nothing is missing or can no longer bridge the gap (for example, after permanently unsaving the anchor posts).
+- **Manage silent/video-only overrides (`picture-only`):** Lists, adds, or removes post IDs in `picture-only-posts.txt`, which tells the downloader to save only the video stream without audio (`bv[acodec=none]`) for listed Reddit videos. Edits normalize newly added entries to lowercase post IDs, preserve existing standalone and inline `#` comments verbatim, leave the file untouched on a no-op `add`, and refuse to modify the file if it contains unrecognized tokens.
+
+```sh
+./reddit-saved-status retry-failures <post-id-or-url> [--item N]
+./reddit-saved-status retry-failures --all
+./reddit-saved-status dismiss-unresolved <post-id-or-url>
+./reddit-saved-status dismiss-unresolved --all
+./reddit-saved-status dismiss-gap <newer-id> <older-id>
+./reddit-saved-status dismiss-gap --all
+./reddit-saved-status picture-only add <post-id-or-url>
+./reddit-saved-status picture-only remove <post-id-or-url>
+./reddit-saved-status picture-only list
+```
+
 ## Logs and local state
 
 The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log` (rotated to `run.log.1` above 5 MB). Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. Posts are downloaded from oldest-saved to newest-saved, regardless of media type, with gallery and mixed-media items in their original order. A retryable interruption or a batch with more work exits with status 75. A Reddit throttle response starts a cooldown before the next request.

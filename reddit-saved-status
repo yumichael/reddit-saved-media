@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Inspect Reddit Saved Media health and manage failures, unresolved posts, gaps, and picture-only IDs."""
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+import reddit_saved_backup as backup
+from reddit_saved_capture import (
+    parse_anchor_list,
+    parse_post_id,
+    read_picture_only_ids,
+    update_picture_only_file,
+)
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_STATE, configured_paths
+
+
+LABEL = "local.reddit-saved-media"
+LAUNCHCTL = "/bin/launchctl"
+PENDING = 75
+
+
+def _permalink(post_id):
+    return f"https://www.reddit.com/comments/{post_id}/"
+
+
+def _resolve_paths(args):
+    state = args.state.expanduser().absolute()
+    saved_paths = configured_paths(state)
+    inbox = (args.inbox if args.inbox is not None else saved_paths["inbox"]).expanduser().absolute()
+    queue = (args.queue if args.queue is not None else saved_paths["queue"]).expanduser().absolute()
+    if args.mapping is not None:
+        mapping = args.mapping.expanduser().absolute()
+    elif args.inbox is not None and inbox.resolve() != saved_paths["inbox"].expanduser().resolve():
+        mapping = inbox.parent / DEFAULT_MAPPING.name
+    else:
+        mapping = saved_paths["mapping"].expanduser().absolute()
+    return state, inbox, queue, mapping
+
+
+def _safe_is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path):
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _check_launchagent():
+    service = f"gui/{os.getuid()}/{LABEL}"
+    plist = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+    info = {"label": LABEL, "plist_exists": _safe_is_file(plist), "loaded": False, "state": "unknown"}
+    if sys.platform != "darwin":
+        info["state"] = "unsupported"
+        return info
+    try:
+        result = subprocess.run([LAUNCHCTL, "print", service], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        info["state"] = f"error: {error}"
+        return info
+    if result.returncode != 0:
+        info["state"] = "not loaded"
+        return info
+    info["loaded"] = True
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("state ="):
+            raw_state = stripped.split("=", 1)[1].strip()
+            info["state"] = "loaded, idle" if raw_state == "not running" else f"loaded, {raw_state}"
+            break
+    else:
+        info["state"] = "loaded"
+    return info
+
+
+def _inspect_backoff(state):
+    path = state / "backoff-until"
+    if not _safe_is_file(path):
+        return {"active": False, "until": None, "remaining_seconds": 0, "invalid": False}
+    try:
+        until = int(path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return {"active": False, "until": None, "remaining_seconds": 0, "invalid": True}
+    remaining = max(0, int(until - time.time()))
+    try:
+        until_iso = datetime.fromtimestamp(until, tz=timezone.utc).isoformat()
+    except (OSError, ValueError, OverflowError):
+        return {
+            "active": remaining > 0,
+            "until": None,
+            "remaining_seconds": remaining,
+            "invalid": True,
+        }
+    return {
+        "active": remaining > 0,
+        "until": until_iso if remaining > 0 else None,
+        "remaining_seconds": remaining,
+        "invalid": False,
+    }
+
+
+def _inspect_backup_file(path):
+    if not _safe_is_file(path):
+        return {"exists": False, "valid": False, "created_at": None, "file_count": 0}
+    manifest = backup.read_manifest(path)
+    if manifest is None:
+        return {"exists": True, "valid": False, "created_at": None, "file_count": 0}
+    return {
+        "exists": True,
+        "valid": True,
+        "created_at": manifest.get("created_at"),
+        "file_count": len(manifest.get("files") or {}),
+    }
+
+
+def _existing_tables(db):
+    return {
+        row[0]
+        for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+
+
+def _post_titles(db, tables, post_ids):
+    if not post_ids:
+        return {}
+    unique_ids = sorted(set(post_ids))
+    titles = {}
+    for table in ("resolved_sources", "media_metadata"):
+        if table not in tables:
+            continue
+        remaining = [pid for pid in unique_ids if pid not in titles]
+        if not remaining:
+            break
+        for start in range(0, len(remaining), 500):
+            chunk = remaining[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for post_id, raw_details in db.execute(
+                f"SELECT post_id, details FROM {table} WHERE post_id IN ({placeholders})",
+                chunk,
+            ):
+                if post_id in titles:
+                    continue
+                try:
+                    title = (json.loads(raw_details) or {}).get("title") or ""
+                except ValueError:
+                    continue
+                if title:
+                    titles[post_id] = title
+    return titles
+
+
+def _capture_titles_fallback(inbox, missing_ids):
+    remaining = set(missing_ids)
+    if not remaining or not _safe_is_dir(inbox):
+        return {}
+    found = {}
+    candidates = []
+    processed = inbox / "Processed"
+    if _safe_is_dir(processed):
+        candidates.extend(processed.glob("reddit-saved-*.json"))
+    candidates.extend(inbox.glob("reddit-saved-*.json"))
+    for path in sorted(candidates, key=lambda p: p.name, reverse=True):
+        if not remaining:
+            break
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        posts = payload.get("posts") if isinstance(payload, dict) else None
+        if not isinstance(posts, list):
+            continue
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            pid = post.get("post_id")
+            title = post.get("title")
+            if isinstance(pid, str) and pid in remaining and isinstance(title, str) and title.strip():
+                found[pid] = " ".join(title.split())
+                remaining.discard(pid)
+    return found
+
+
+def collect_status(state, inbox, queue, mapping):
+    """Collect read-only pipeline health, coverage, queue, failure, and backup information."""
+    inbox_exists = _safe_is_dir(inbox)
+    pending_json = sorted(p.name for p in inbox.glob("reddit-saved-*.json")) if inbox_exists else []
+    legacy_html = sorted(p.name for p in inbox.glob("reddit-saved-*.html")) if inbox_exists else []
+    queue_exists = _safe_is_dir(queue)
+    queue_files = (
+        sum(1 for p in queue.iterdir() if not p.name.startswith(".") and p.is_file())
+        if queue_exists else 0
+    )
+
+    picture_only_ids, invalid_picture_only = read_picture_only_ids(state / "picture-only-posts.txt")
+    archive_path = state / "archive.sqlite3"
+    archive_exists = _safe_is_file(archive_path)
+    archive_info = {
+        "exists": archive_exists,
+        "published_media": 0,
+        "pending_media": 0,
+        "organized_media": 0,
+        "pending_organize_moves": 0,
+        "coverage_state": None,
+        "open_gaps": [],
+        "unresolved_posts": [],
+        "failures": [],
+        "exhausted_failures": [],
+    }
+
+    if archive_exists:
+        uri = f"{archive_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.execute("BEGIN")
+            try:
+                tables = _existing_tables(db)
+                if "media" in tables:
+                    archive_info["published_media"] = db.execute(
+                        "SELECT COUNT(*) FROM media WHERE pending = 0"
+                    ).fetchone()[0]
+                    archive_info["pending_media"] = db.execute(
+                        "SELECT COUNT(*) FROM media WHERE pending != 0"
+                    ).fetchone()[0]
+                if "organized_media" in tables:
+                    archive_info["organized_media"] = db.execute(
+                        "SELECT COUNT(*) FROM organized_media WHERE organized_at IS NOT NULL"
+                    ).fetchone()[0]
+                    archive_info["pending_organize_moves"] = db.execute(
+                        "SELECT COUNT(*) FROM organized_media WHERE organized_at IS NULL"
+                    ).fetchone()[0]
+
+                raw_cov = None
+                if "coverage_state" in tables:
+                    cols = {row[1] for row in db.execute("PRAGMA table_info(coverage_state)")}
+                    if "anchor_ids" in cols:
+                        raw_cov = db.execute(
+                            "SELECT latest_top_post_id, captured_at, anchor_ids FROM coverage_state WHERE id = 1"
+                        ).fetchone()
+                    else:
+                        row = db.execute(
+                            "SELECT latest_top_post_id, captured_at FROM coverage_state WHERE id = 1"
+                        ).fetchone()
+                        if row:
+                            raw_cov = (row[0], row[1], json.dumps([row[0]]))
+
+                raw_gaps = (
+                    db.execute(
+                        "SELECT newer_post_id, older_post_id, opened_at, source_capture, reason "
+                        "FROM coverage_gaps ORDER BY opened_at, newer_post_id, older_post_id"
+                    ).fetchall()
+                    if "coverage_gaps" in tables else []
+                )
+                raw_unresolved = (
+                    db.execute(
+                        "SELECT post_id, reason FROM unresolved_posts ORDER BY post_id"
+                    ).fetchall()
+                    if "unresolved_posts" in tables else []
+                )
+                raw_failures = (
+                    db.execute(
+                        "SELECT post_id, item, attempts FROM failures ORDER BY attempts DESC, post_id, item"
+                    ).fetchall()
+                    if "failures" in tables else []
+                )
+
+                needed_ids = []
+                if raw_cov:
+                    needed_ids.append(raw_cov[0])
+                for newer_id, older_id, *_ in raw_gaps:
+                    needed_ids.extend((newer_id, older_id))
+                needed_ids.extend(pid for pid, _ in raw_unresolved)
+                needed_ids.extend(pid for pid, _, _ in raw_failures)
+                titles = _post_titles(db, tables, needed_ids)
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+        missing_title_ids = [pid for pid in needed_ids if pid not in titles]
+        if missing_title_ids:
+            titles.update(_capture_titles_fallback(inbox, missing_title_ids))
+
+        if raw_cov:
+            top_id, cap_at, raw_anchors = raw_cov
+            anchors = parse_anchor_list(raw_anchors, top_id)
+            archive_info["coverage_state"] = {
+                "latest_top_post_id": top_id,
+                "title": titles.get(top_id, ""),
+                "permalink": _permalink(top_id),
+                "captured_at": cap_at,
+                "anchor_count": len(anchors),
+            }
+        for newer_id, older_id, opened_at, source_capture, reason in raw_gaps:
+            archive_info["open_gaps"].append({
+                "newer_post_id": newer_id,
+                "newer_title": titles.get(newer_id, ""),
+                "newer_permalink": _permalink(newer_id),
+                "older_post_id": older_id,
+                "older_title": titles.get(older_id, ""),
+                "older_permalink": _permalink(older_id),
+                "opened_at": opened_at,
+                "source_capture": source_capture,
+                "reason": reason,
+            })
+        for post_id, reason in raw_unresolved:
+            archive_info["unresolved_posts"].append({
+                "post_id": post_id,
+                "title": titles.get(post_id, ""),
+                "permalink": _permalink(post_id),
+                "reason": reason,
+            })
+        for post_id, item, attempts in raw_failures:
+            entry = {
+                "post_id": post_id,
+                "item": item,
+                "attempts": attempts,
+                "title": titles.get(post_id, ""),
+                "permalink": _permalink(post_id),
+            }
+            archive_info["failures"].append(entry)
+            if attempts >= 3:
+                archive_info["exhausted_failures"].append(entry)
+
+    backup_dir = inbox.parent / "Backup"
+    return {
+        "launchagent": _check_launchagent(),
+        "paths": {
+            "state": str(state),
+            "inbox": str(inbox),
+            "inbox_exists": inbox_exists,
+            "pending_captures": pending_json,
+            "legacy_html_files": legacy_html,
+            "queue": str(queue),
+            "queue_exists": queue_exists,
+            "queue_file_count": queue_files,
+            "mapping": str(mapping),
+            "mapping_exists": _safe_is_file(mapping),
+        },
+        "backoff": _inspect_backoff(state),
+        "picture_only": {
+            "count": len(picture_only_ids),
+            "post_ids": sorted(picture_only_ids),
+            "invalid_entries": invalid_picture_only,
+        },
+        "archive": archive_info,
+        "backups": {
+            "latest": _inspect_backup_file(backup_dir / backup.LATEST),
+            "previous": _inspect_backup_file(backup_dir / backup.PREVIOUS),
+        },
+    }
+
+
+def _format_duration(seconds):
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def print_status(info):
+    la = info["launchagent"]
+    print(f"LaunchAgent: {la['label']} ({la['state']}, plist {'present' if la['plist_exists'] else 'missing'})")
+
+    paths = info["paths"]
+    inbox_note = (
+        f"{len(paths['pending_captures'])} pending JSON capture(s)"
+        if paths["inbox_exists"] else "missing or unmounted"
+    )
+    print(f"Inbox:       {paths['inbox']} ({inbox_note})")
+    if paths["legacy_html_files"]:
+        print(f"  WARNING:   {len(paths['legacy_html_files'])} ignored legacy HTML file(s) in inbox")
+    queue_note = f"{paths['queue_file_count']} file(s)" if paths["queue_exists"] else "missing or unmounted"
+    print(f"Queue:       {paths['queue']} ({queue_note})")
+    print(f"Mapping:     {paths['mapping']} ({'present' if paths['mapping_exists'] else 'missing'})")
+
+    backoff = info["backoff"]
+    if backoff["invalid"] and backoff["active"]:
+        print(
+            f"Backoff:     WARNING — active with out-of-range backoff-until timestamp "
+            f"({_format_duration(backoff['remaining_seconds'])} remaining)"
+        )
+    elif backoff["invalid"]:
+        print("Backoff:     WARNING — corrupted backoff-until file")
+    elif backoff["active"]:
+        print(f"Backoff:     active ({_format_duration(backoff['remaining_seconds'])} remaining, until {backoff['until']})")
+    else:
+        print("Backoff:     none")
+
+    arch = info["archive"]
+    if not arch["exists"]:
+        print("Archive:     not created yet")
+    else:
+        print(
+            f"Archive:     {arch['published_media']} published, {arch['pending_media']} staged pending, "
+            f"{arch['organized_media']} organized, {arch['pending_organize_moves']} pending organize move(s)"
+        )
+        cov = arch["coverage_state"]
+        if cov:
+            title_part = f" — {cov['title']}" if cov["title"] else ""
+            print(
+                f"Top post:    {cov['latest_top_post_id']}{title_part} "
+                f"({cov['captured_at']}, {cov['anchor_count']} anchor(s))"
+            )
+            print(f"             {cov['permalink']}")
+        else:
+            print("Top post:    unset")
+
+        gaps = arch["open_gaps"]
+        print(f"Open gaps:   {len(gaps)}")
+        for gap in gaps:
+            newer_label = f"{gap['newer_post_id']} ({gap['newer_title']})" if gap["newer_title"] else gap["newer_post_id"]
+            older_label = f"{gap['older_post_id']} ({gap['older_title']})" if gap["older_title"] else gap["older_post_id"]
+            print(f"  - {newer_label} -> {older_label} [{gap['opened_at']}]")
+            print(f"    reason: {gap['reason']}")
+            print(f"    newer:  {gap['newer_permalink']}")
+            print(f"    older:  {gap['older_permalink']}")
+
+        unresolved = arch["unresolved_posts"]
+        print(f"Unresolved:  {len(unresolved)}")
+        for item in unresolved:
+            title_part = f" — {item['title']}" if item["title"] else ""
+            print(f"  - {item['post_id']}{title_part}: {item['reason']} ({item['permalink']})")
+
+        failures = arch["failures"]
+        exhausted = arch["exhausted_failures"]
+        print(f"Failures:    {len(failures)} total ({len(exhausted)} exhausted)")
+        for item in failures:
+            if item["attempts"] >= 3:
+                status_tag = "EXHAUSTED"
+            elif item["attempts"] == 0:
+                status_tag = "queued for retry (0/3)"
+            else:
+                status_tag = f"attempt {item['attempts']}/3"
+            title_part = f" — {item['title']}" if item["title"] else ""
+            print(f"  - {item['post_id']} item {item['item']} [{status_tag}]{title_part} ({item['permalink']})")
+
+    pic = info["picture_only"]
+    pic_extra = f", WARNING: {len(pic['invalid_entries'])} invalid entry(s)" if pic["invalid_entries"] else ""
+    print(f"Picture-only:{' '}{pic['count']} post(s){pic_extra}")
+
+    latest = info["backups"]["latest"]
+    if not latest["exists"]:
+        backup_summary = "missing"
+    elif not latest["valid"]:
+        backup_summary = "CORRUPT"
+    else:
+        backup_summary = f"valid ({latest['created_at']}, {latest['file_count']} file(s))"
+    print(f"Last backup: {backup_summary}")
+
+
+def _acquire_run_lock(state):
+    state.mkdir(parents=True, exist_ok=True)
+    lock_file = (state / "run.lock").open("a")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        print("A downloader or organizer run is active. Retry after it exits.", file=sys.stderr)
+        return None
+    return lock_file
+
+
+def _parse_id_args(raw_values):
+    parsed = []
+    invalid = []
+    for raw in raw_values:
+        pid = parse_post_id(raw)
+        if pid:
+            parsed.append(pid)
+        else:
+            invalid.append(raw)
+    return list(dict.fromkeys(parsed)), invalid
+
+
+def _cmd_retry_failures(state, args):
+    if bool(args.all) == bool(args.posts):
+        print("Specify either one or more post IDs/URLs or --all.", file=sys.stderr)
+        return 2
+    if args.item is not None and args.item < 0:
+        print("--item must be a non-negative integer.", file=sys.stderr)
+        return 2
+    if args.item is not None and (args.all or len(args.posts) != 1):
+        print("--item can only be used with a single post ID.", file=sys.stderr)
+        return 2
+
+    post_ids, invalid = _parse_id_args(args.posts)
+    if invalid:
+        print(f"Invalid Reddit post ID or URL: {', '.join(invalid)}", file=sys.stderr)
+        return 1
+
+    archive = state / "archive.sqlite3"
+    if not archive.is_file():
+        print(f"Archive does not exist: {archive}", file=sys.stderr)
+        return 1
+
+    lock = _acquire_run_lock(state)
+    if lock is None:
+        return PENDING
+    try:
+        with closing(sqlite3.connect(archive)) as db:
+            tables = _existing_tables(db)
+            if "failures" not in tables:
+                print("No failures table exists in the archive.")
+                return 0 if args.all else 1
+            if args.all:
+                target_pids = [row[0] for row in db.execute("SELECT DISTINCT post_id FROM failures")]
+                with db:
+                    queued = db.execute("UPDATE failures SET attempts = 0").rowcount
+            else:
+                missing = []
+                for pid in post_ids:
+                    if args.item is not None:
+                        found = db.execute(
+                            "SELECT 1 FROM failures WHERE post_id = ? AND item = ? LIMIT 1", (pid, args.item)
+                        ).fetchone()
+                    else:
+                        found = db.execute("SELECT 1 FROM failures WHERE post_id = ? LIMIT 1", (pid,)).fetchone()
+                    if not found:
+                        missing.append(pid)
+                if missing:
+                    print(f"No failure record found for: {', '.join(missing)}", file=sys.stderr)
+                    return 1
+                target_pids = post_ids
+                queued = 0
+                with db:
+                    for pid in post_ids:
+                        if args.item is not None:
+                            queued += db.execute(
+                                "UPDATE failures SET attempts = 0 WHERE post_id = ? AND item = ?", (pid, args.item)
+                            ).rowcount
+                        else:
+                            queued += db.execute(
+                                "UPDATE failures SET attempts = 0 WHERE post_id = ?", (pid,)
+                            ).rowcount
+            uncached = []
+            if target_pids:
+                if "resolved_sources" in tables:
+                    uncached = [
+                        pid for pid in target_pids
+                        if not db.execute("SELECT 1 FROM resolved_sources WHERE post_id = ?", (pid,)).fetchone()
+                    ]
+                else:
+                    uncached = list(target_pids)
+            print(f"Queued {queued} failure record(s) for retry on the next run.")
+            if uncached:
+                print(
+                    f"WARNING: not cached in resolved_sources (needs a capture file to retry): {', '.join(uncached)}",
+                    file=sys.stderr,
+                )
+            return 0
+    finally:
+        lock.close()
+
+
+def _cmd_dismiss_unresolved(state, args):
+    if bool(args.all) == bool(args.posts):
+        print("Specify either one or more post IDs/URLs or --all.", file=sys.stderr)
+        return 2
+    post_ids, invalid = _parse_id_args(args.posts)
+    if invalid:
+        print(f"Invalid Reddit post ID or URL: {', '.join(invalid)}", file=sys.stderr)
+        return 1
+
+    archive = state / "archive.sqlite3"
+    if not archive.is_file():
+        print(f"Archive does not exist: {archive}", file=sys.stderr)
+        return 1
+
+    lock = _acquire_run_lock(state)
+    if lock is None:
+        return PENDING
+    try:
+        with closing(sqlite3.connect(archive)) as db:
+            if "unresolved_posts" not in _existing_tables(db):
+                print("No unresolved_posts table exists in the archive.")
+                return 0 if args.all else 1
+            if args.all:
+                with db:
+                    removed = db.execute("DELETE FROM unresolved_posts").rowcount
+                print(f"Dismissed {removed} unresolved post(s).")
+                return 0
+            missing = [
+                pid for pid in post_ids
+                if not db.execute("SELECT 1 FROM unresolved_posts WHERE post_id = ? LIMIT 1", (pid,)).fetchone()
+            ]
+            if missing:
+                print(f"No unresolved post found for: {', '.join(missing)}", file=sys.stderr)
+                return 1
+            total_removed = 0
+            with db:
+                for pid in post_ids:
+                    total_removed += db.execute("DELETE FROM unresolved_posts WHERE post_id = ?", (pid,)).rowcount
+            print(f"Dismissed {total_removed} unresolved post(s).")
+            return 0
+    finally:
+        lock.close()
+
+
+def _cmd_dismiss_gap(state, args):
+    if args.all and args.endpoints:
+        print("Specify either NEWER_ID OLDER_ID or --all, not both.", file=sys.stderr)
+        return 2
+    if not args.all and len(args.endpoints) != 2:
+        print("Specify NEWER_ID OLDER_ID or --all.", file=sys.stderr)
+        return 2
+
+    newer_id = older_id = None
+    if not args.all:
+        newer_id = parse_post_id(args.endpoints[0])
+        older_id = parse_post_id(args.endpoints[1])
+        if not newer_id or not older_id:
+            print("Both gap endpoints must be valid Reddit post IDs or URLs.", file=sys.stderr)
+            return 1
+
+    archive = state / "archive.sqlite3"
+    if not archive.is_file():
+        print(f"Archive does not exist: {archive}", file=sys.stderr)
+        return 1
+
+    lock = _acquire_run_lock(state)
+    if lock is None:
+        return PENDING
+    try:
+        with closing(sqlite3.connect(archive)) as db:
+            if "coverage_gaps" not in _existing_tables(db):
+                print("No coverage_gaps table exists in the archive.")
+                return 0 if args.all else 1
+            if args.all:
+                with db:
+                    removed = db.execute("DELETE FROM coverage_gaps").rowcount
+                print(f"Dismissed {removed} coverage gap(s).")
+                return 0
+            with db:
+                removed = db.execute(
+                    "DELETE FROM coverage_gaps WHERE newer_post_id = ? AND older_post_id = ?",
+                    (newer_id, older_id),
+                ).rowcount
+            if removed == 0:
+                print(f"No open coverage gap found for ({newer_id} -> {older_id}).", file=sys.stderr)
+                return 1
+            print(f"Dismissed coverage gap ({newer_id} -> {older_id}).")
+            return 0
+    finally:
+        lock.close()
+
+
+def _cmd_picture_only(state, args):
+    path = state / "picture-only-posts.txt"
+    if args.action == "list":
+        if args.posts:
+            print("picture-only list does not take post IDs.", file=sys.stderr)
+            return 2
+        ids, invalid = read_picture_only_ids(path)
+        for pid in sorted(ids):
+            print(pid)
+        if invalid:
+            print(f"WARNING: unrecognized entries in {path.name}: {', '.join(invalid)}", file=sys.stderr)
+            return 1
+        return 0
+
+    if not args.posts:
+        print(f"picture-only {args.action} requires one or more post IDs or URLs.", file=sys.stderr)
+        return 2
+    target_ids, invalid_args = _parse_id_args(args.posts)
+    if invalid_args:
+        print(f"Invalid Reddit post ID or URL: {', '.join(invalid_args)}", file=sys.stderr)
+        return 1
+
+    lock = _acquire_run_lock(state)
+    if lock is None:
+        return PENDING
+    try:
+        existing, invalid_existing = read_picture_only_ids(path)
+        if invalid_existing:
+            print(
+                f"Refusing to modify {path.name} with unrecognized entries: {', '.join(invalid_existing)}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.action == "add":
+            added = [pid for pid in target_ids if pid not in existing]
+            _, updated = update_picture_only_file(path, add=target_ids)
+            print(f"Added {len(added)} post(s) to {path.name} ({len(updated)} total).")
+            return 0
+        missing = [pid for pid in target_ids if pid not in existing]
+        if missing:
+            print(f"Not present in {path.name}: {', '.join(missing)}", file=sys.stderr)
+            return 1
+        _, updated = update_picture_only_file(path, remove=target_ids)
+        print(f"Removed {len(target_ids)} post(s) from {path.name} ({len(updated)} total).")
+        return 0
+    finally:
+        lock.close()
+
+
+def _build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--state", type=Path, default=argparse.SUPPRESS)
+    common.add_argument("--inbox", type=Path, default=argparse.SUPPRESS)
+    common.add_argument("--queue", type=Path, default=argparse.SUPPRESS)
+    common.add_argument("--mapping", type=Path, default=argparse.SUPPRESS)
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--inbox", type=Path, help="capture inbox folder; defaults to installed or standard inbox")
+    parser.add_argument("--queue", type=Path, help="media queue folder; defaults to installed or standard queue")
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed or standard mapping")
+    parser.add_argument("--json", action="store_true", help="emit status report as JSON")
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_retry = subparsers.add_parser(
+        "retry-failures", parents=[common], help="reset failure attempts to 0 so the next run retries them"
+    )
+    p_retry.add_argument("posts", nargs="*", help="Reddit post ID(s) or URL(s)")
+    p_retry.add_argument("--all", action="store_true", help="clear all failure rows")
+    p_retry.add_argument("--item", type=int, help="gallery item index (only with a single post ID)")
+
+    p_unres = subparsers.add_parser(
+        "dismiss-unresolved", parents=[common], help="remove rows from unresolved_posts"
+    )
+    p_unres.add_argument("posts", nargs="*", help="Reddit post ID(s) or URL(s)")
+    p_unres.add_argument("--all", action="store_true", help="dismiss all unresolved posts")
+
+    p_gap = subparsers.add_parser(
+        "dismiss-gap", parents=[common], help="dismiss an open coverage gap (NEWER_ID OLDER_ID) or --all"
+    )
+    p_gap.add_argument("endpoints", nargs="*", metavar="POST_ID", help="NEWER_ID OLDER_ID")
+    p_gap.add_argument("--all", action="store_true", help="dismiss all open coverage gaps")
+
+    p_pic = subparsers.add_parser(
+        "picture-only", parents=[common], help="list, add, or remove normalized IDs in picture-only-posts.txt"
+    )
+    p_pic.add_argument("action", choices=("list", "add", "remove"))
+    p_pic.add_argument("posts", nargs="*", help="Reddit post ID(s) or URL(s)")
+
+    return parser
+
+
+def main():
+    parser = _build_parser()
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.command is None:
+            state, inbox, queue, mapping = _resolve_paths(args)
+            info = collect_status(state, inbox, queue, mapping)
+            if args.json:
+                print(json.dumps(info, indent=2, ensure_ascii=False))
+            else:
+                print_status(info)
+            return 0
+        state = args.state.expanduser().absolute()
+        if args.command == "retry-failures":
+            return _cmd_retry_failures(state, args)
+        if args.command == "dismiss-unresolved":
+            return _cmd_dismiss_unresolved(state, args)
+        if args.command == "dismiss-gap":
+            return _cmd_dismiss_gap(state, args)
+        if args.command == "picture-only":
+            return _cmd_picture_only(state, args)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"Status error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

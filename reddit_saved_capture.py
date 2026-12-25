@@ -5,15 +5,142 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
+
+from reddit_saved_fs import atomic_write
 
 
 SCHEMA_VERSION = 1
 CAPTURE_SOURCE = "reddit-saved"
 ANCHOR_WINDOW_SIZE = 10
 MAX_GALLERY_SIZE = 1000
-POST_ID_RE = re.compile(r"^[a-z0-9]+$")
+POST_ID_RE = re.compile(r"^[a-z0-9]+$", re.ASCII)
+POST_REF_RE = re.compile(r"^(?:t3_)?([a-z0-9]+)$", re.IGNORECASE | re.ASCII)
+POST_PATH_RE = re.compile(
+    r"^/(?:(?:r|u|user)/[A-Za-z0-9_-]+/)?(?:comments|gallery)/([a-z0-9]+)(?:/|$)",
+    re.IGNORECASE | re.ASCII,
+)
+REDDIT_HOSTS = frozenset({"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com"})
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SOURCE_KINDS = frozenset({"image", "dash", "hls"})
+
+
+def parse_post_id(value):
+    """Extract a lowercase Reddit base-36 post ID from a bare ID, t3_ fullname, or Reddit URL."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if match := POST_REF_RE.fullmatch(text):
+        return match[1].lower()
+    try:
+        url = urlsplit(text)
+        _ = url.port
+    except ValueError:
+        return None
+    if url.scheme not in {"", "http", "https"} or url.username or url.password:
+        return None
+    host = (url.hostname or "").lower()
+    if (url.scheme or text.startswith("//")) and not host:
+        return None
+    if host == "redd.it":
+        if match := POST_REF_RE.fullmatch(url.path.strip("/")):
+            return match[1].lower()
+        return None
+    if host and host not in REDDIT_HOSTS:
+        return None
+    if match := POST_PATH_RE.match(url.path):
+        return match[1].lower()
+    return None
+
+
+def read_picture_only_ids(path):
+    """Read picture-only-posts.txt, ignoring comments and normalizing IDs/URLs.
+
+    Returns (valid_ids_set, invalid_tokens_list).
+    """
+    path = Path(path)
+    if not path.is_file():
+        return set(), []
+    valid = set()
+    invalid = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for token in line.split():
+            post_id = parse_post_id(token)
+            if post_id:
+                valid.add(post_id)
+            else:
+                invalid.append(token)
+    return valid, invalid
+
+
+def write_picture_only_ids(path, post_ids):
+    """Atomically write sorted unique lowercase post IDs to picture-only-posts.txt."""
+    normalized = sorted({pid.lower() for pid in post_ids})
+    content = ("\n".join(normalized) + "\n") if normalized else ""
+    atomic_write(Path(path), content, 0o600)
+
+
+def update_picture_only_file(path, *, add=(), remove=()):
+    """Update picture-only-posts.txt while preserving existing lines and # comments.
+
+    Returns (changed, final_ids_set). Assumes callers have already validated that the
+    existing file has no unrecognized tokens.
+    """
+    path = Path(path)
+    add_ids = {pid.lower() for pid in add}
+    remove_ids = {pid.lower() for pid in remove}
+    if not path.is_file():
+        final_ids = add_ids - remove_ids
+        if not final_ids:
+            return False, set()
+        write_picture_only_ids(path, final_ids)
+        return True, final_ids
+
+    original_text = path.read_text(encoding="utf-8")
+    lines = original_text.splitlines()
+    existing_ids = set()
+    new_lines = []
+    changed = False
+
+    for raw_line in lines:
+        code_part, sep, comment_part = raw_line.partition("#")
+        stripped = code_part.strip()
+        if not stripped:
+            new_lines.append(raw_line)
+            continue
+        tokens = stripped.split()
+        kept_tokens = []
+        removed_any = False
+        for token in tokens:
+            pid = parse_post_id(token)
+            if pid and pid in remove_ids:
+                removed_any = True
+                changed = True
+            else:
+                kept_tokens.append(token)
+                if pid:
+                    existing_ids.add(pid)
+        if not removed_any:
+            new_lines.append(raw_line)
+        elif kept_tokens:
+            suffix = f" #{comment_part}" if sep else ""
+            new_lines.append(" ".join(kept_tokens) + suffix)
+
+    to_append = sorted((add_ids - remove_ids) - existing_ids)
+    if to_append:
+        new_lines.extend(to_append)
+        existing_ids.update(to_append)
+        changed = True
+
+    if changed:
+        content = ("\n".join(new_lines) + "\n") if new_lines else ""
+        atomic_write(path, content, 0o600)
+    return changed, existing_ids
 
 
 class CaptureError(ValueError):
@@ -291,12 +418,16 @@ def create_coverage_tables(db):
             db.execute("ALTER TABLE coverage_gaps ADD COLUMN older_anchors TEXT NOT NULL DEFAULT '[]'")
 
 
-def _parse_anchor_list(raw, fallback_id):
+def parse_anchor_list(raw, fallback_id):
     try:
         parsed = json.loads(raw) if raw else []
     except ValueError:
         parsed = []
-    anchors = tuple(a for a in parsed if isinstance(a, str) and POST_ID_RE.fullmatch(a))
+    if not isinstance(parsed, list):
+        parsed = []
+    anchors = tuple(
+        dict.fromkeys(a for a in parsed if isinstance(a, str) and POST_ID_RE.fullmatch(a))
+    )
     if not anchors:
         return (fallback_id,)
     if fallback_id and fallback_id not in anchors:
@@ -312,7 +443,7 @@ def get_coverage_state(db):
     if not row:
         return None
     latest_top, captured_at, raw_anchors = row
-    anchors = _parse_anchor_list(raw_anchors, latest_top)
+    anchors = parse_anchor_list(raw_anchors, latest_top)
     if anchors[0] != latest_top:
         anchors = (latest_top, *(a for a in anchors if a != latest_top))
     return latest_top, captured_at, anchors
@@ -410,7 +541,7 @@ def record_capture_coverage(db, capture):
 
     # Close existing gaps only on direct contiguous-run evidence from a clean capture at least as recent as opened_at.
     for newer_id, older_id, opened_at, source_capture, reason, raw_older_anchors in existing_rows:
-        older_anchors = _parse_anchor_list(raw_older_anchors, older_id)
+        older_anchors = parse_anchor_list(raw_older_anchors, older_id)
         resolved = False
         if capture.unidentified_count == 0 and capture.captured_at >= opened_at:
             for run in capture.contiguous_runs:
