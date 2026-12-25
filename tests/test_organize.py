@@ -122,15 +122,20 @@ def test_create_mapping_does_not_overwrite_existing(tmp_path):
     assert "/custom" in mapping.read_text(encoding="utf-8")
 
 
-def test_sync_mapping_preserves_comments_and_preconfigured_entries(workspace):
+def test_sync_mapping_sorts_alphabetically_and_preserves_entries_and_comments(workspace):
     initial = (
         '# My personal header\n'
         'root = "~/gdrive/Media"\n\n'
         '[subreddits]\n'
-        '# Art group\n'
-        'preconfigured = "Art/Pre"\n'
+        '# Section-wide note\n\n'
+        '# Keep attached to preconfigured\n'
+        'preconfigured = "Art/Pre" # inline note\n\n'
+        '# Detached middle note\n\n'
         'blank_kept = ""\n'
         'Origami = "Art/Origami"\n'
+        '# Trailing note\n\n'
+        '[extra]\n'
+        'keep = true\n'
     )
     workspace["mapping"].write_text(initial, encoding="utf-8")
     _seed_archive_item(workspace, "p1", "origami", "f1.png")
@@ -138,19 +143,56 @@ def test_sync_mapping_preserves_comments_and_preconfigured_entries(workspace):
     _seed_archive_item(workspace, "p3", "3DPrinting", "f3.png")
 
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
-        changed = config.sync_mapping(workspace["mapping"], db)
-        assert changed is True
-        # Second sync is a no-op.
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        # Second sync is idempotent.
         assert config.sync_mapping(workspace["mapping"], db) is False
 
-    updated = workspace["mapping"].read_text(encoding="utf-8")
-    assert "# My personal header" in updated
-    assert "# Art group" in updated
-    assert 'preconfigured = "Art/Pre"' in updated
-    assert 'blank_kept = ""' in updated
-    assert 'Origami = "Art/Origami"' in updated
-    assert '3DPrinting = ""' in updated
-    assert 'generative = ""' in updated
-    # Origami was already mapped case-insensitively, so no duplicate origami entry was appended.
-    assert updated.lower().count("origami =") == 1
+    expected = (
+        '# My personal header\n'
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Section-wide note\n\n'
+        '3DPrinting = ""\n'
+        'blank_kept = ""\n'
+        'generative = ""\n'
+        'Origami = "Art/Origami"\n'
+        '# Keep attached to preconfigured\n'
+        'preconfigured = "Art/Pre" # inline note\n\n'
+        '# Detached middle note\n\n'
+        '# Trailing note\n\n'
+        '[extra]\n'
+        'keep = true\n'
+    )
+    assert workspace["mapping"].read_text(encoding="utf-8") == expected
+
+
+def test_sync_mapping_resorts_out_of_order_entries_without_new_downloads(workspace):
+    workspace["mapping"].write_text(
+        'root = "~/gdrive/Media"\n\n[subreddits]\nzebra = "Animals/Zebra"\nApple = "Food/Apple"\n',
+        encoding="utf-8",
+    )
+    _seed_archive_item(workspace, "p1", "apple", "f1.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    assert workspace["mapping"].read_text(encoding="utf-8") == (
+        'root = "~/gdrive/Media"\n\n[subreddits]\nApple = "Food/Apple"\nzebra = "Animals/Zebra"\n'
+    )
+
+
+def test_sync_mapping_handles_multiline_value_fallback(workspace):
+    workspace["mapping"].write_text(
+        'root = "~/gdrive/Media"\n\n[subreddits]\nzebra = """\nAnimals/Zebra"""\n',
+        encoding="utf-8",
+    )
+    _seed_archive_item(workspace, "p1", "apple", "f1.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+
+    assert workspace["mapping"].read_text(encoding="utf-8") == (
+        'root = "~/gdrive/Media"\n\n[subreddits]\napple = ""\nzebra = "Animals/Zebra"\n'
+    )
 

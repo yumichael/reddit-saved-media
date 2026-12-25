@@ -30,7 +30,7 @@ def mapping_text(root, destinations, subreddits):
         f'root = {json.dumps(root, ensure_ascii=False)}',
         '',
         '# Specify existing folders relative to root. Blank destinations leave files in the queue.',
-        '# New subreddits from successfully downloaded media are appended automatically.',
+        '# New subreddits from successfully downloaded media are added automatically.',
         '[subreddits]',
     ]
     for key, name in sorted(names.items()):
@@ -38,23 +38,95 @@ def mapping_text(root, destinations, subreddits):
     return "\n".join(lines) + "\n"
 
 
-def _append_subreddits(original, additions):
-    block = "\n".join(additions)
+def _parse_subreddit_section(section_body, existing):
+    top_blocks = []
+    detached_blocks = []
+    pending_comments = []
+    parsed_entries = {}
+    seen_entry = False
+
+    for line in section_body.splitlines():
+        if not line.strip():
+            if pending_comments:
+                (detached_blocks if seen_entry else top_blocks).append(pending_comments)
+                pending_comments = []
+            continue
+        if line.lstrip().startswith("#"):
+            pending_comments.append(line)
+            continue
+        try:
+            parsed = tomllib.loads(line)
+        except tomllib.TOMLDecodeError:
+            return None
+        if len(parsed) != 1:
+            return None
+        name, value = next(iter(parsed.items()))
+        key = name.casefold()
+        if not isinstance(value, str) or key not in existing or key in parsed_entries:
+            return None
+        parsed_entries[key] = (pending_comments, line)
+        pending_comments = []
+        seen_entry = True
+
+    if pending_comments:
+        (detached_blocks if seen_entry else top_blocks).append(pending_comments)
+    if set(parsed_entries) != set(existing):
+        return None
+    return top_blocks, parsed_entries, detached_blocks
+
+
+def _render_subreddit_section(top_blocks, entry_map, detached_blocks):
+    parts = []
+    for block in top_blocks:
+        parts.append("\n".join(block))
+    if entry_map:
+        entry_lines = []
+        for key in sorted(entry_map):
+            comments, line = entry_map[key]
+            entry_lines.extend(comments)
+            entry_lines.append(line)
+        parts.append("\n".join(entry_lines))
+    for block in detached_blocks:
+        parts.append("\n".join(block))
+    return "\n\n".join(parts)
+
+
+def _sync_subreddits(original, existing, missing):
     header = re.search(r"(?m)^[ \t]*\[subreddits\][ \t]*(?:#.*)?$", original)
     if not header:
+        if not missing:
+            return original
+        additions = [_format_subreddit_entry(name, "") for _, name in sorted(missing.items())]
         sep = "" if not original or original.endswith("\n\n") else ("\n" if original.endswith("\n") else "\n\n")
-        return f"{original}{sep}[subreddits]\n{block}\n"
+        return f"{original}{sep}[subreddits]\n" + "\n".join(additions) + "\n"
+
     after_header = original[header.end():]
     next_table = re.search(r"(?m)^[ \t]*\[", after_header)
-    if next_table:
-        section_end = header.end() + next_table.start()
-        prefix = original[:section_end]
-        suffix = original[section_end:]
-        stripped = prefix.rstrip("\n")
-        trailing_newlines = prefix[len(stripped):] or "\n\n"
-        return f"{stripped}\n{block}{trailing_newlines}{suffix}"
-    stripped = original.rstrip("\n")
-    return f"{stripped}\n{block}\n"
+    section_raw = after_header[:next_table.start()] if next_table else after_header
+    after = after_header[next_table.start():] if next_table else ""
+    section_body = (
+        section_raw[2:] if section_raw.startswith("\r\n")
+        else (section_raw[1:] if section_raw.startswith("\n") else section_raw)
+    )
+
+    parsed = _parse_subreddit_section(section_body, existing)
+    if parsed is not None:
+        top_blocks, parsed_entries, detached_blocks = parsed
+        if not missing and list(parsed_entries) == sorted(parsed_entries):
+            return original
+        for key, name in missing.items():
+            parsed_entries[key] = ([], _format_subreddit_entry(name, ""))
+        rendered = _render_subreddit_section(top_blocks, parsed_entries, detached_blocks)
+    else:
+        combined = {key: ([], _format_subreddit_entry(name, value)) for key, (name, value) in existing.items()}
+        for key, name in missing.items():
+            combined[key] = ([], _format_subreddit_entry(name, ""))
+        rendered = _render_subreddit_section([], combined, [])
+
+    prefix = original[:header.end()]
+    if after:
+        return f"{prefix}\n{rendered}\n\n{after}" if rendered else f"{prefix}\n\n{after}"
+    return f"{prefix}\n{rendered}\n" if rendered else f"{prefix}\n"
 
 
 def create_mapping(path, subreddits=()):
@@ -83,20 +155,14 @@ def sync_mapping(path, db):
         root, entries = config.get("root", ""), config.get("subreddits", {})
         if not isinstance(root, str) or not isinstance(entries, dict):
             raise ValueError("Invalid organizer mapping root or subreddit table.")
-        existing = set()
+        existing = {}
         for name, value in entries.items():
             key = name.casefold()
             if not isinstance(value, str) or key in existing:
                 raise ValueError(f"Invalid or duplicate organizer mapping for {name}.")
-            existing.add(key)
-        missing = [
-            _format_subreddit_entry(name, "")
-            for key, name in sorted(names.items())
-            if key not in existing
-        ]
-        if not missing:
-            return False
-        content = _append_subreddits(original, missing)
+            existing[key] = (name, value)
+        missing = {key: name for key, name in names.items() if key not in existing}
+        content = _sync_subreddits(original, existing, missing)
         tomllib.loads(content)
     if original == content:
         return False
