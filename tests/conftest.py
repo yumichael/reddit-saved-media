@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import pytest
 
@@ -120,7 +121,8 @@ def _python_bin_dir(tmp_path):
     shim_dir.mkdir(exist_ok=True)
     shim = shim_dir / "python3"
     if not shim.exists():
-        shim.symlink_to(exe)
+        shim.write_text(f'#!/bin/sh\nexec {shlex.quote(str(exe))} "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
     return str(shim_dir)
 
 
