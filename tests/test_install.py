@@ -22,6 +22,11 @@ def test_python_dir_prefers_matching_stable_path_entry(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{stable_bin}{os.pathsep}{os.environ.get('PATH', '')}")
     assert install_mod.python_dir() == str(stable_bin)
 
+    # Relative PATH entries become absolute without resolving symlinks.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"./stable_bin{os.pathsep}{os.environ.get('PATH', '')}")
+    assert install_mod.python_dir() == str(stable_bin)
+
     # When PATH python3 points to a different binary, fall back to sys.executable's parent.
     other_bin = tmp_path / "other_bin"
     other_bin.mkdir()

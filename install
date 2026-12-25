@@ -29,8 +29,8 @@ def python_dir():
     resolved_current = Path(sys.executable).resolve()
     which_python = shutil.which("python3")
     if which_python and Path(which_python).resolve() == resolved_current:
-        return str(Path(which_python).parent)
-    return str(Path(sys.executable).parent)
+        return os.path.abspath(Path(which_python).parent)
+    return os.path.abspath(Path(sys.executable).parent)
 
 
 def tool_path():
@@ -38,7 +38,7 @@ def tool_path():
     missing = [name for name, path in tools.items() if not path]
     if missing:
         raise OSError(f"Install these tools and make them available on PATH: {', '.join(missing)}")
-    directories = [python_dir(), *[str(Path(path).parent) for path in tools.values()]]
+    directories = [python_dir(), *[os.path.abspath(Path(path).parent) for path in tools.values()]]
     directories += ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     return os.pathsep.join(dict.fromkeys(directories))
 
