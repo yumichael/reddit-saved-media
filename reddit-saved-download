@@ -386,7 +386,12 @@ def read_backoff(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path, nargs="+", help="Capture Contract v1 JSON file(s)")
+    parser.add_argument("capture", type=Path, nargs="*", help="Capture Contract v1 JSON file(s)")
+    parser.add_argument(
+        "--retry-failures",
+        action="store_true",
+        help="retry queued failure items (attempts < 3) from cached resolved_sources without a capture file",
+    )
     parser.add_argument(
         "--rename-queued", action="store_true", help="update names and metadata for files in the queue"
     )
@@ -407,16 +412,26 @@ def main():
     args = parser.parse_args()
     if args.batch_size < 1 or args.interval < 0:
         parser.error("batch size must be positive and interval must be nonnegative")
+    if args.retry_failures:
+        if args.capture or args.metadata_capture or args.rename_queued or args.dry_run:
+            parser.error(
+                "--retry-failures cannot be combined with capture files, --dry-run, --rename-queued, or --metadata-capture"
+            )
+    elif not args.capture:
+        parser.error("the following arguments are required: capture")
 
-    try:
-        _, posts = load_captures(args.capture)
-        _, supplemental = load_captures(args.metadata_capture) if args.metadata_capture else ([], [])
-    except CaptureError as error:
-        note(f"Invalid capture: {error}")
-        return 1
-    if args.dry_run:
-        ready, unresolved, _ = plan_items(posts)
-        return int(bool(unresolved))
+    posts = []
+    supplemental = []
+    if not args.retry_failures:
+        try:
+            _, posts = load_captures(args.capture)
+            _, supplemental = load_captures(args.metadata_capture) if args.metadata_capture else ([], [])
+        except CaptureError as error:
+            note(f"Invalid capture: {error}")
+            return 1
+        if args.dry_run:
+            ready, unresolved, _ = plan_items(posts)
+            return int(bool(unresolved))
 
     try:
         saved_paths = configured_paths(args.state)
@@ -465,24 +480,68 @@ def main():
         db = set_up_archive(args.state)
         publish_failed = False
         mapping_error = False
+        retry_needs_review = False
+        unresolved = {}
         try:
             publish_pending(db, staging, queue)
             metadata.publish_renames(db, queue)
-            metadata.remember_posts(db, supplemental)
-            metadata.remember_posts(db, posts)
-            known_sources = {post_id: json.loads(details) for post_id, details in db.execute("SELECT post_id, details FROM resolved_sources")}
-            ready, unresolved, resolved = plan_items(posts, known_sources)
-            with db:
-                db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())
-                db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
-                    (post_id,) for post_id, post in resolved.items()
-                    if confirmed_empty(post) or confirmed_external_link(post)
-                ))
-                db.executemany("INSERT OR REPLACE INTO resolved_sources VALUES (?, ?)", (
-                    (post_id, json.dumps(post, ensure_ascii=False)) for post_id, post in resolved.items()
-                    if post_id not in known_sources or post != known_sources[post_id]
-                ))
-            ready = [(metadata.add_post_metadata(db, post), index, urls) for post, index, urls in ready]
+            if args.retry_failures:
+                retry_rows = db.execute(
+                    "SELECT post_id, item FROM failures WHERE attempts < 3 ORDER BY post_id, item"
+                ).fetchall()
+                retry_by_post = {}
+                for post_id, item_idx in retry_rows:
+                    retry_by_post.setdefault(post_id, set()).add(item_idx)
+                ready = []
+                required_by_post = {}
+                for post_id, wanted_items in retry_by_post.items():
+                    row = db.execute(
+                        "SELECT details FROM resolved_sources WHERE post_id = ?", (post_id,)
+                    ).fetchone()
+                    if not row:
+                        note(f"https://www.reddit.com/comments/{post_id}/ cannot retry: not cached in resolved_sources")
+                        retry_needs_review = True
+                        continue
+                    try:
+                        cached_post = json.loads(row[0])
+                        if not isinstance(cached_post, dict):
+                            raise ValueError("cached resolved_sources entry is not an object")
+                        items = media_for(cached_post)
+                    except (ValueError, TypeError, KeyError) as error:
+                        note(f"https://www.reddit.com/comments/{post_id}/ cannot retry cached source: {error}")
+                        with db:
+                            for idx in wanted_items:
+                                db.execute("UPDATE failures SET attempts = 3 WHERE post_id = ? AND item = ?", (post_id, idx))
+                        retry_needs_review = True
+                        continue
+                    items_by_index = {index: urls for index, urls in items}
+                    required_by_post[post_id] = set(items_by_index)
+                    enriched = metadata.add_post_metadata(db, cached_post)
+                    for idx in sorted(wanted_items):
+                        if idx in items_by_index:
+                            ready.append((enriched, idx, items_by_index[idx]))
+                        else:
+                            note(f"https://www.reddit.com/comments/{post_id}/ item {idx}: missing from cached sources")
+                            with db:
+                                db.execute("UPDATE failures SET attempts = 3 WHERE post_id = ? AND item = ?", (post_id, idx))
+                            retry_needs_review = True
+                note(f"{len(ready)} queued retry item(s) ready")
+            else:
+                metadata.remember_posts(db, supplemental)
+                metadata.remember_posts(db, posts)
+                known_sources = {post_id: json.loads(details) for post_id, details in db.execute("SELECT post_id, details FROM resolved_sources")}
+                ready, unresolved, resolved = plan_items(posts, known_sources)
+                with db:
+                    db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())
+                    db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
+                        (post_id,) for post_id, post in resolved.items()
+                        if confirmed_empty(post) or confirmed_external_link(post)
+                    ))
+                    db.executemany("INSERT OR REPLACE INTO resolved_sources VALUES (?, ?)", (
+                        (post_id, json.dumps(post, ensure_ascii=False)) for post_id, post in resolved.items()
+                        if post_id not in known_sources or post != known_sources[post_id]
+                    ))
+                ready = [(metadata.add_post_metadata(db, post), index, urls) for post, index, urls in ready]
             if args.rename_queued:
                 renamed = metadata.rename_queued(db, queue, ready, FFMPEG)
                 metadata.export_index(db, args.state)
@@ -496,6 +555,8 @@ def main():
             for post, index, urls in ready:
                 key = post["post_id"], index
                 if db.execute("SELECT 1 FROM media WHERE post_id = ? AND item = ?", key).fetchone():
+                    with db:
+                        db.execute("DELETE FROM failures WHERE post_id = ? AND item = ?", key)
                     archived += 1
                     continue
                 prior = db.execute("SELECT attempts FROM failures WHERE post_id = ? AND item = ?", key).fetchone()
@@ -528,9 +589,12 @@ def main():
                     retry |= previous_attempts < 2
                     note(f"https://www.reddit.com/comments/{post['post_id']}/ item {index}: {error}")
             completed = {(post_id, item) for post_id, item in db.execute("SELECT post_id, item FROM media WHERE pending=0")}
-            required = {}
-            for post, item, _ in ready:
-                required.setdefault(post["post_id"], set()).add(item)
+            if args.retry_failures:
+                required = required_by_post
+            else:
+                required = {}
+                for post, item, _ in ready:
+                    required.setdefault(post["post_id"], set()).add(item)
             with db:
                 db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
                     (post_id,) for post_id, items in required.items()
@@ -555,7 +619,7 @@ def main():
         return 1
     if retry:
         return PENDING
-    return NEEDS_REVIEW if unresolved or failed or exhausted or mapping_error else 0
+    return NEEDS_REVIEW if unresolved or failed or exhausted or mapping_error or retry_needs_review else 0
 
 
 if __name__ == "__main__":

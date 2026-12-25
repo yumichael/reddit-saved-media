@@ -73,6 +73,15 @@ def test_parse_post_id_and_picture_only_normalization(tmp_path):
     assert capture_mod.parse_post_id("https://i.redd.it/abc123.png") is None
     assert capture_mod.parse_post_id("ftp://www.reddit.com/comments/abc123/") is None
     assert capture_mod.parse_post_id("https://[reddit.com/") is None
+    assert capture_mod.parse_post_id("https:/comments/abc123") is None
+    assert capture_mod.parse_post_id("///comments/abc123") is None
+    assert capture_mod.parse_post_id("https://reddit.com:invalid/comments/abc123") is None
+    assert capture_mod.parse_post_id("https://reddit.com:99999/comments/abc123") is None
+    assert capture_mod.parse_post_id("t3_\u0131bc123") is None
+    assert capture_mod.parse_post_id("https://www.reddit.com/comments/\u017fbc123/") is None
+
+    for non_list in ("null", "42", '"abc"', '{"a": 1}', "[]", "not-json"):
+        assert capture_mod.parse_anchor_list(non_list, "top1") == ("top1",)
 
     pic_file = tmp_path / "picture-only-posts.txt"
     pic_file.write_text(
@@ -150,17 +159,24 @@ def test_status_reports_full_health_json_and_text_without_run_lock(workspace, py
     assert "Broken Video" in res_text.stdout
     assert "valid (" in res_text.stdout
 
-    # Out-of-range backoff timestamp (e.g. milliseconds) and empty anchor_ids='[]' are handled cleanly.
+    # Out-of-range future backoff timestamp stays active while marked invalid, and non-list anchor_ids fall back cleanly.
     (workspace["state"] / "backoff-until").write_text("999999999999999999\n", encoding="utf-8")
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
-        db.execute("UPDATE coverage_state SET anchor_ids = '[]' WHERE id = 1")
+        db.execute("UPDATE coverage_state SET anchor_ids = 'null' WHERE id = 1")
     res_edge = subprocess.run(
         [STATUS_SCRIPT, "--state", workspace["state"], "--json"],
         env=python_env, capture_output=True, text=True, check=True,
     )
     edge_data = json.loads(res_edge.stdout)
     assert edge_data["backoff"]["invalid"] is True
+    assert edge_data["backoff"]["active"] is True
+    assert edge_data["backoff"]["remaining_seconds"] > 0
     assert edge_data["archive"]["coverage_state"]["anchor_count"] == 1
+    res_edge_text = subprocess.run(
+        [STATUS_SCRIPT, "--state", workspace["state"]],
+        env=python_env, capture_output=True, text=True, check=True,
+    )
+    assert "active with out-of-range backoff-until timestamp" in res_edge_text.stdout
 
 
 def test_status_mutating_subcommands_manage_failures_unresolved_gaps_and_picture_only(workspace, python_env):
@@ -176,7 +192,10 @@ def test_status_mutating_subcommands_manage_failures_unresolved_gaps_and_picture
         )
         assert busy.returncode == 75
 
-    # retry-failures for a single item using a full Reddit URL.
+    # Corrupt paths.json must not block state-only mutating subcommands.
+    (workspace["state"] / "paths.json").write_text("{corrupt", encoding="utf-8")
+
+    # retry-failures resets attempts to 0 for a single item using a full Reddit URL.
     r1 = subprocess.run(
         [
             STATUS_SCRIPT, "retry-failures", "--state", workspace["state"],
@@ -186,27 +205,30 @@ def test_status_mutating_subcommands_manage_failures_unresolved_gaps_and_picture
     )
     assert r1.returncode == 0, r1.stderr + r1.stdout
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
-        assert db.execute("SELECT post_id, item FROM failures ORDER BY post_id, item").fetchall() == [
-            ("bad1", 1), ("bad2", 0),
+        assert db.execute("SELECT post_id, item, attempts FROM failures ORDER BY post_id, item").fetchall() == [
+            ("bad1", 0, 0), ("bad1", 1, 2), ("bad2", 0, 1),
         ]
 
-    # Typo in explicit IDs fails cleanly without deleting valid sibling IDs (all-or-nothing).
+    # Typo in explicit IDs fails cleanly without updating valid sibling IDs (all-or-nothing).
     r_miss = subprocess.run(
         [STATUS_SCRIPT, "--state", workspace["state"], "retry-failures", "bad2", "nonexistent"],
         env=python_env, capture_output=True, text=True,
     )
     assert r_miss.returncode == 1
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
-        assert db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] == 2
+        assert db.execute("SELECT attempts FROM failures WHERE post_id = 'bad2'").fetchone()[0] == 1
 
-    # retry-failures --all clears remaining rows.
+    # retry-failures --all resets all rows to 0 (and warns for rows missing from resolved_sources).
     r_all = subprocess.run(
         [STATUS_SCRIPT, "--state", workspace["state"], "retry-failures", "--all"],
         env=python_env, capture_output=True, text=True,
     )
     assert r_all.returncode == 0
+    assert "not cached in resolved_sources" in r_all.stderr
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
-        assert db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] == 0
+        assert db.execute("SELECT post_id, item, attempts FROM failures ORDER BY post_id, item").fetchall() == [
+            ("bad1", 0, 0), ("bad1", 1, 0), ("bad2", 0, 0),
+        ]
 
     # dismiss-unresolved via t3_ fullname.
     u1 = subprocess.run(
@@ -229,26 +251,110 @@ def test_status_mutating_subcommands_manage_failures_unresolved_gaps_and_picture
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
         assert db.execute("SELECT COUNT(*) FROM coverage_gaps").fetchone()[0] == 0
 
-    # picture-only add / list / remove normalizes URLs and fullnames.
+    # picture-only add / list / remove preserves standalone and inline # comments and avoids rewriting on no-op add.
+    pic_path = workspace["state"] / "picture-only-posts.txt"
+    initial_pic = (
+        "# Videos to keep photo-only\n"
+        "https://www.reddit.com/r/origami/comments/VID1/slug/ # broken audio\n"
+        "t3_vid2 https://redd.it/vid3 # keep both\n"
+    )
+    pic_path.write_text(initial_pic, encoding="utf-8")
+
+    # No-op add leaves file untouched verbatim.
+    p_noop = subprocess.run(
+        [STATUS_SCRIPT, "--state", workspace["state"], "picture-only", "add", "vid1"],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert p_noop.returncode == 0, p_noop.stderr + p_noop.stdout
+    assert pic_path.read_text(encoding="utf-8") == initial_pic
+
+    # Adding a new ID appends without stripping existing comments or lines.
     p_add = subprocess.run(
         [
             STATUS_SCRIPT, "--state", workspace["state"], "picture-only", "add",
-            "https://www.reddit.com/r/origami/comments/VID2/slug/", "t3_vid1",
+            "https://www.reddit.com/r/origami/comments/VID4/slug/",
         ],
         env=python_env, capture_output=True, text=True,
     )
     assert p_add.returncode == 0, p_add.stderr + p_add.stdout
-    assert (workspace["state"] / "picture-only-posts.txt").read_text(encoding="utf-8") == "vid1\nvid2\n"
+    assert pic_path.read_text(encoding="utf-8") == initial_pic + "vid4\n"
 
     p_list = subprocess.run(
         [STATUS_SCRIPT, "--state", workspace["state"], "picture-only", "list"],
         env=python_env, capture_output=True, text=True, check=True,
     )
-    assert p_list.stdout.splitlines() == ["vid1", "vid2"]
+    assert p_list.stdout.splitlines() == ["vid1", "vid2", "vid3", "vid4"]
 
+    # Removing one ID from a multi-token commented line preserves the remaining token and inline comment.
     p_rm = subprocess.run(
-        [STATUS_SCRIPT, "--state", workspace["state"], "picture-only", "remove", "https://redd.it/vid1"],
+        [
+            STATUS_SCRIPT, "--state", workspace["state"], "picture-only", "remove",
+            "https://redd.it/vid1", "t3_vid2",
+        ],
         env=python_env, capture_output=True, text=True,
     )
-    assert p_rm.returncode == 0
-    assert (workspace["state"] / "picture-only-posts.txt").read_text(encoding="utf-8") == "vid2\n"
+    assert p_rm.returncode == 0, p_rm.stderr + p_rm.stdout
+    assert pic_path.read_text(encoding="utf-8") == (
+        "# Videos to keep photo-only\n"
+        "https://redd.it/vid3 # keep both\n"
+        "vid4\n"
+    )
+
+
+def test_retry_failures_end_to_end_via_scheduler_after_capture_processed(workspace, stub_tools):
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], workspace["mapping"])
+    cap = workspace["inbox"] / "reddit-saved-2026-12-25T10-00-00-000Z.json"
+    cap.write_text(
+        make_capture_json([
+            make_post_data("good1", feed_index=0, title="Good Crane"),
+            make_post_data("flaky1", feed_index=1, title="Flaky Crane"),
+        ]),
+        encoding="utf-8",
+    )
+
+    # Fail flaky1 three times until exhausted; scheduler moves capture to Processed/ on the 3rd attempt.
+    fail_env = stub_tools["env"](STUB_FAIL_URLS="https://i.redd.it/flaky1.png")
+    for expected_rc in (75, 75, 0):
+        res = subprocess.run(
+            [REPO_ROOT / "reddit-saved-schedule", "--interval", "0", "--state", workspace["state"]],
+            env=fail_env, capture_output=True, text=True,
+        )
+        assert res.returncode == expected_rc, res.stdout + res.stderr
+
+    assert not cap.exists()
+    assert (workspace["inbox"] / "Processed" / cap.name).is_file()
+
+    # Status reports flaky1 as EXHAUSTED.
+    st1 = subprocess.run(
+        [STATUS_SCRIPT, "--state", workspace["state"], "--json"],
+        env=fail_env, capture_output=True, text=True, check=True,
+    )
+    data1 = json.loads(st1.stdout)
+    assert len(data1["archive"]["exhausted_failures"]) == 1
+    assert data1["archive"]["exhausted_failures"][0]["post_id"] == "flaky1"
+
+    # Queue retry via reddit-saved-status; flaky1 stays visible at 0/3 (not exhausted).
+    rq = subprocess.run(
+        [STATUS_SCRIPT, "--state", workspace["state"], "retry-failures", "flaky1"],
+        env=fail_env, capture_output=True, text=True,
+    )
+    assert rq.returncode == 0, rq.stdout + rq.stderr
+    st2 = subprocess.run(
+        [STATUS_SCRIPT, "--state", workspace["state"]],
+        env=fail_env, capture_output=True, text=True, check=True,
+    )
+    assert "queued for retry (0/3)" in st2.stdout
+
+    # Next scheduled run with an empty inbox retries flaky1 from resolved_sources and clears failures.
+    ok_env = stub_tools["env"]()
+    res_retry = subprocess.run(
+        [REPO_ROOT / "reddit-saved-schedule", "--interval", "0", "--state", workspace["state"]],
+        env=ok_env, capture_output=True, text=True,
+    )
+    assert res_retry.returncode == 0, res_retry.stdout + res_retry.stderr
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] == 0
+        assert sorted(r[0] for r in db.execute("SELECT post_id FROM media WHERE pending = 0")) == ["flaky1", "good1"]
+        assert db.execute("SELECT latest_top_post_id FROM coverage_state WHERE id = 1").fetchone()[0] == "good1"
+    assert len(list(workspace["queue"].iterdir())) == 2

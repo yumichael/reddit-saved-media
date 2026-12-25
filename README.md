@@ -94,7 +94,7 @@ Inspect LaunchAgent health, pending captures, backoff cooldowns, coverage state,
 ./reddit-saved-status --json
 ```
 
-Use subcommands to manage failures, unresolved posts, coverage gaps (for example, if an anchor post was permanently unsaved), and `picture-only-posts.txt` (accepts bare post IDs, `t3_` fullnames, or Reddit post URLs, and ignores `#` comments):
+Use subcommands to manage failures, unresolved posts, coverage gaps (for example, if an anchor post was permanently unsaved), and `picture-only-posts.txt`. `retry-failures` resets attempts to `0` so the next scheduled run automatically retries queued items from cached `resolved_sources` without re-processing archived captures. `picture-only` accepts bare post IDs, `t3_` fullnames, or Reddit post URLs while preserving `#` comments:
 
 ```sh
 ./reddit-saved-status retry-failures <post-id-or-url>

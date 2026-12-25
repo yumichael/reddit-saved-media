@@ -14,11 +14,11 @@ SCHEMA_VERSION = 1
 CAPTURE_SOURCE = "reddit-saved"
 ANCHOR_WINDOW_SIZE = 10
 MAX_GALLERY_SIZE = 1000
-POST_ID_RE = re.compile(r"^[a-z0-9]+$")
-POST_REF_RE = re.compile(r"^(?:t3_)?([a-z0-9]+)$", re.IGNORECASE)
+POST_ID_RE = re.compile(r"^[a-z0-9]+$", re.ASCII)
+POST_REF_RE = re.compile(r"^(?:t3_)?([a-z0-9]+)$", re.IGNORECASE | re.ASCII)
 POST_PATH_RE = re.compile(
     r"^/(?:(?:r|u|user)/[A-Za-z0-9_-]+/)?(?:comments|gallery)/([a-z0-9]+)(?:/|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 REDDIT_HOSTS = frozenset({"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com"})
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -36,11 +36,14 @@ def parse_post_id(value):
         return match[1].lower()
     try:
         url = urlsplit(text)
+        _ = url.port
     except ValueError:
         return None
     if url.scheme not in {"", "http", "https"} or url.username or url.password:
         return None
     host = (url.hostname or "").lower()
+    if (url.scheme or text.startswith("//")) and not host:
+        return None
     if host == "redd.it":
         if match := POST_REF_RE.fullmatch(url.path.strip("/")):
             return match[1].lower()
@@ -80,6 +83,64 @@ def write_picture_only_ids(path, post_ids):
     normalized = sorted({pid.lower() for pid in post_ids})
     content = ("\n".join(normalized) + "\n") if normalized else ""
     atomic_write(Path(path), content, 0o600)
+
+
+def update_picture_only_file(path, *, add=(), remove=()):
+    """Update picture-only-posts.txt while preserving existing lines and # comments.
+
+    Returns (changed, final_ids_set). Assumes callers have already validated that the
+    existing file has no unrecognized tokens.
+    """
+    path = Path(path)
+    add_ids = {pid.lower() for pid in add}
+    remove_ids = {pid.lower() for pid in remove}
+    if not path.is_file():
+        final_ids = add_ids - remove_ids
+        if not final_ids:
+            return False, set()
+        write_picture_only_ids(path, final_ids)
+        return True, final_ids
+
+    original_text = path.read_text(encoding="utf-8")
+    lines = original_text.splitlines()
+    existing_ids = set()
+    new_lines = []
+    changed = False
+
+    for raw_line in lines:
+        code_part, sep, comment_part = raw_line.partition("#")
+        stripped = code_part.strip()
+        if not stripped:
+            new_lines.append(raw_line)
+            continue
+        tokens = stripped.split()
+        kept_tokens = []
+        removed_any = False
+        for token in tokens:
+            pid = parse_post_id(token)
+            if pid and pid in remove_ids:
+                removed_any = True
+                changed = True
+            else:
+                kept_tokens.append(token)
+                if pid:
+                    existing_ids.add(pid)
+        if not removed_any:
+            new_lines.append(raw_line)
+        elif kept_tokens:
+            suffix = f" #{comment_part}" if sep else ""
+            new_lines.append(" ".join(kept_tokens) + suffix)
+
+    to_append = sorted((add_ids - remove_ids) - existing_ids)
+    if to_append:
+        new_lines.extend(to_append)
+        existing_ids.update(to_append)
+        changed = True
+
+    if changed:
+        content = ("\n".join(new_lines) + "\n") if new_lines else ""
+        atomic_write(path, content, 0o600)
+    return changed, existing_ids
 
 
 class CaptureError(ValueError):
@@ -362,7 +423,11 @@ def parse_anchor_list(raw, fallback_id):
         parsed = json.loads(raw) if raw else []
     except ValueError:
         parsed = []
-    anchors = tuple(a for a in parsed if isinstance(a, str) and POST_ID_RE.fullmatch(a))
+    if not isinstance(parsed, list):
+        parsed = []
+    anchors = tuple(
+        dict.fromkeys(a for a in parsed if isinstance(a, str) and POST_ID_RE.fullmatch(a))
+    )
     if not anchors:
         return (fallback_id,)
     if fallback_id and fallback_id not in anchors:
