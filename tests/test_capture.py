@@ -181,14 +181,13 @@ def test_coverage_ledger_opens_and_closes_gaps_with_direct_evidence(tmp_path):
     assert u4b.closed_gaps == ()
     assert [(n, o) for n, o, *_ in u4b.open_gaps] == [("p2", "p5")]
 
-    # 5. Clean mid-feed capture bridging p2 -> (p5, p6) directly closes (p2, p5) without changing latest_top.
+    # 5. Clean mid-feed capture bridging p2 -> p5 directly closes (p2, p5) even without p6.
     u5 = write_and_record(
         "c5.json",
         [
             make_post_data("p2", feed_index=2),
             make_post_data("p4", feed_index=3),
             make_post_data("p5", feed_index=4),
-            make_post_data("p6", feed_index=5),
         ],
         captured_at="2026-12-24T14:00:00Z",
     )
@@ -281,11 +280,19 @@ def test_coverage_ledger_surviving_anchors_singleton_baseline_and_internal_gaps_
         path.write_text(make_capture_json(posts, captured_at=captured_at), encoding="utf-8")
         return capture_mod.record_capture_coverage(db, capture_mod.load_capture(path))
 
-    # Singleton baseline [s0] does NOT advance when re-capturing [s0] alone (preserves uncertainty).
+    # Singleton baseline [s0] does NOT advance when re-capturing [s0] alone or [s0, s1] (no reversed gap).
     u1 = write_and_record("s1.json", [make_post_data("s0", feed_index=0)], captured_at="2026-12-24T08:00:00Z")
     assert u1.advanced_top is True
     u2 = write_and_record("s2.json", [make_post_data("s0", feed_index=0)], captured_at="2026-12-24T08:30:00Z")
     assert u2.advanced_top is False
+    assert u2.opened_gaps == ()
+    u2b = write_and_record(
+        "s2b.json",
+        [make_post_data("s0", feed_index=0), make_post_data("s1", feed_index=1)],
+        captured_at="2026-12-24T08:45:00Z",
+    )
+    assert u2b.advanced_top is False
+    assert u2b.opened_gaps == ()
     assert capture_mod.get_coverage_state(db)[1] == "2026-12-24T08:00:00+00:00"
 
     # Upgrading from singleton with [a@0, b@1, c@2] when s0 is absent opens (c, s0) and stores 3 anchors [a, b, c].
@@ -334,4 +341,7 @@ def test_coverage_ledger_surviving_anchors_singleton_baseline_and_internal_gaps_
     assert [(n, o) for n, o, _ in u6.opened_gaps] == [("c", "d")]
     # Anchor window retains up to 10 posts from capture.posts even when an internal gap splits the capture.
     assert capture_mod.get_coverage_state(db)[2] == ("top", "n0", "n1", "c", "d")
+
+    # Direct unit check: gap (b, a) with older_anchors=[a, b, c] closes when [n, b, c] includes b at newer_pos.
+    assert capture_mod._gap_closed_by_run(("n", "b", "c"), "b", "a", ("a", "b", "c")) is True
     db.close()

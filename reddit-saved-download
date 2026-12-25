@@ -69,14 +69,20 @@ def video_manifests(url):
     return [url] if video_source(url) else []
 
 
+def has_media_evidence(post):
+    return bool(
+        post["sources"]
+        or post["gallery_size"]
+        or image_source(post["content_url"])
+        or video_manifests(post["content_url"])
+    )
+
+
 def confirmed_empty(post):
     return (
         post.get("no_media", False)
         and post["kind"] in {"multi_media", "crosspost", "text", "gallery", "video", "gif"}
-        and not post["sources"]
-        and not post["gallery_size"]
-        and not image_source(post["content_url"])
-        and not video_manifests(post["content_url"])
+        and not has_media_evidence(post)
     )
 
 
@@ -84,11 +90,8 @@ def confirmed_external_link(post):
     return (
         post["kind"] == "crosspost"
         and post.get("resolved_kind") == "link"
-        and not post["sources"]
-        and not post["gallery_size"]
         and bool(post["content_url"])
-        and not image_source(post["content_url"])
-        and not video_manifests(post["content_url"])
+        and not has_media_evidence(post)
     )
 
 
@@ -152,7 +155,7 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
                 "gallery_size": original["gallery_size"],
                 "resolved_kind": resolved_kind,
             }
-        if confirmed_empty(original):
+        if confirmed_empty(original) and not has_media_evidence(post):
             return post | {
                 "content_url": original["content_url"],
                 "sources": [],
@@ -160,7 +163,11 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
                 "no_media": True,
                 "resolved_kind": original.get("resolved_kind") or original["kind"],
             }
-        if (original["kind"] == "link" or confirmed_external_link(original)) and original["content_url"]:
+        if (
+            (original["kind"] == "link" or confirmed_external_link(original))
+            and original["content_url"]
+            and not has_media_evidence(post)
+        ):
             return post | {
                 "content_url": original["content_url"],
                 "sources": [],
@@ -340,7 +347,7 @@ def plan_items(posts, known_sources=None):
             items = media_for(post)
         except ValueError as error:
             cached = known_sources.get(post["post_id"])
-            if cached and not (confirmed_empty(cached) and (post["sources"] or post["gallery_size"])):
+            if cached and not ((confirmed_empty(cached) or confirmed_external_link(cached)) and has_media_evidence(post)):
                 post = post | {
                     field: cached[field]
                     for field in ("kind", "content_url", "sources", "gallery_size")

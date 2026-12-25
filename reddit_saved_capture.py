@@ -357,23 +357,24 @@ def _find_overlap_index(post_positions, anchor_ids):
 
 
 def _gap_closed_by_run(run, newer_id, older_id, older_anchors):
-    """Return True if a contiguous run bridges newer_id to older_id (or two surviving ordered anchors)."""
+    """Return True if a contiguous run bridges newer_id to older_id or two surviving ordered anchors."""
     positions = {pid: idx for idx, pid in enumerate(run)}
     if newer_id not in positions:
         return False
     newer_pos = positions[newer_id]
+    if older_id in positions and newer_pos < positions[older_id]:
+        return True
     if len(older_anchors) >= 2:
         matched = [
             (anchor_idx, positions[aid])
             for anchor_idx, aid in enumerate(older_anchors)
-            if aid in positions and positions[aid] > newer_pos
+            if aid in positions and positions[aid] >= newer_pos
         ]
         for i, (ai1, pos1) in enumerate(matched):
             for ai2, pos2 in matched[i + 1:]:
                 if ai1 < ai2 and pos1 < pos2:
                     return True
-        return False
-    return older_id in positions and newer_pos < positions[older_id]
+    return False
 
 
 @dataclass(frozen=True)
@@ -441,10 +442,8 @@ def record_capture_coverage(db, capture):
     if capture.starts_at_top and not historical and capture.unidentified_count == 0:
         if previous_anchors and overlap_index is None:
             bottom_id = capture.posts[-1]["post_id"]
-            target_anchor = next(
-                (aid for aid in previous_anchors if aid not in post_ids),
-                next((aid for aid in previous_anchors if aid != bottom_id), None),
-            )
+            # Only open an overlap gap toward an anchor absent from this capture (never a reversed gap).
+            target_anchor = next((aid for aid in previous_anchors if aid not in post_ids), None)
             if target_anchor:
                 if (bottom_id, target_anchor) not in surviving:
                     reason = f"capture did not confirm overlap with prior anchor {target_anchor}"
@@ -458,7 +457,7 @@ def record_capture_coverage(db, capture):
                 new_top = capture.posts[0]["post_id"]
                 new_anchors = [post["post_id"] for post in capture.posts[:ANCHOR_WINDOW_SIZE]]
                 advanced_top = True
-            elif len(capture.posts) >= 2 and bottom_id == previous_anchors[0]:
+            elif len(previous_anchors) == 1 and len(capture.posts) >= 2 and bottom_id == previous_anchors[0]:
                 # Singleton baseline upgraded by a multi-post capture ending at that anchor.
                 new_top = capture.posts[0]["post_id"]
                 new_anchors = [post["post_id"] for post in capture.posts[:ANCHOR_WINDOW_SIZE]]

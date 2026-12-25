@@ -103,6 +103,29 @@ def test_resolve_crosspost_from_capture():
     assert resolved_map["xp2"]["resolved_kind"] == "link"
     assert resolved_map["xp2"]["content_url"] == "https://example.com/story"
 
+    # Positive media evidence on a crosspost is never overwritten by empty/external-link originals or caches.
+    orig_empty = _post("orig3", kind="text", no_media=True)
+    xp_partial_link = _post(
+        "xp3",
+        kind="crosspost",
+        content_url="https://www.reddit.com/r/origami/comments/orig2/story/",
+        gallery_size=2,
+        sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}],
+    )
+    xp_partial_empty = _post(
+        "xp4",
+        kind="crosspost",
+        content_url="https://www.reddit.com/r/origami/comments/orig3/empty/",
+        gallery_size=2,
+        sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}],
+    )
+    cached_link = {
+        "xp3": _post("xp3", kind="crosspost", resolved_kind="link", content_url="https://example.com/story"),
+    }
+    _, unresolved2, resolved2 = dl_mod.plan_items([xp_partial_link, xp_partial_empty, orig_link, orig_empty], cached_link)
+    assert set(unresolved2) == {"xp3", "xp4"}
+    assert "xp3" not in resolved2 and "xp4" not in resolved2
+
 
 def test_end_to_end_download_deduplication_and_mapping_sync(workspace, stub_tools):
     capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"

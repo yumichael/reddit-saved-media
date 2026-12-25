@@ -59,7 +59,8 @@
 
     const cards = new Map();
     const skippedIndices = new Set();
-    const unidentifiedCards = new Set();
+    const unidentifiedSlots = new Set();
+    const unidentifiedNoIndex = new Set();
     const knownCardIds = new WeakMap();
     const knownPostIndices = new Set();
 
@@ -235,10 +236,14 @@
         /sorry,\s*this post has been removed|sorry,\s*this post was deleted/i.test(text);
     }
 
+    function hasMediaEvidence(entry) {
+      return Boolean(entry.gallerySize || entry.sources.size);
+    }
+
     function complete(entry) {
-      if (entry.attributes["data-no-media"] === "true" && !entry.gallerySize && !entry.sources.size) return true;
+      if (entry.attributes["data-no-media"] === "true" && !hasMediaEvidence(entry)) return true;
       if (entry.attributes["post-type"] === "crosspost" && entry.attributes["data-resolved-post-type"] === "link" &&
-          entry.attributes["content-href"]) {
+          entry.attributes["content-href"] && !hasMediaEvidence(entry)) {
         return true;
       }
       if (entry.gallerySize) {
@@ -295,7 +300,7 @@
             sources: new Map(),
           };
           captureMedia(card, source);
-          if (!entry.gallerySize && !entry.sources.size && (confirmedTextOnly(card, source) || confirmedRemoved(card, source))) {
+          if (!hasMediaEvidence(entry) && (confirmedTextOnly(card, source) || confirmedRemoved(card, source))) {
             a["data-no-media"] = "true";
             continue;
           }
@@ -306,14 +311,16 @@
           if (["image", "gif", "video"].includes(targetType) && (direct || video)) {
             a["content-href"] = direct || video;
             a["data-resolved-post-type"] = targetType;
-          } else if (a["post-type"] === "crosspost" && targetType === "link" && targetHref) {
+          } else if (a["post-type"] === "crosspost" && targetType === "link" && targetHref && !hasMediaEvidence(entry)) {
             a["content-href"] = direct || targetHref;
             a["data-resolved-post-type"] = "link";
           }
           if (complete(source)) {
-            entry.gallerySize = source.gallerySize;
-            entry.sources = source.sources;
-            if (targetType) a["data-resolved-post-type"] = targetType;
+            if (!entry.gallerySize || (source.gallerySize >= entry.gallerySize && source.sources.size)) {
+              entry.gallerySize = source.gallerySize;
+              entry.sources = source.sources;
+              if (targetType) a["data-resolved-post-type"] = targetType;
+            }
           }
         } catch (error) {
           console.warn("Saved media recovery:", id, error.message);
@@ -339,7 +346,10 @@
       const idx = parseFeedIndex(element.getAttribute("feedindex"));
       if (idx === null) return;
       if (element.matches("shreddit-post")) {
-        if (isPromotedPost(element)) skippedIndices.add(idx);
+        if (isPromotedPost(element)) {
+          skippedIndices.add(idx);
+          unidentifiedSlots.delete(idx);
+        }
         return;
       }
       const hasRegularPost = [...element.querySelectorAll("shreddit-post")].some(post => !isPromotedPost(post));
@@ -347,7 +357,10 @@
       const isNonPost = element.matches(NON_POST_SELECTOR) ||
         Boolean(element.querySelector(NON_POST_SELECTOR)) ||
         [...element.querySelectorAll("shreddit-post")].some(isPromotedPost);
-      if (isNonPost) skippedIndices.add(idx);
+      if (isNonPost) {
+        skippedIndices.add(idx);
+        unidentifiedSlots.delete(idx);
+      }
     }
 
     function collect(card) {
@@ -355,31 +368,31 @@
       if (card.parentElement?.closest("shreddit-post")) return;
       if (isPromotedPost(card)) {
         const promotedIdx = parseFeedIndex(card.getAttribute("feedindex") ?? card.closest("[feedindex]")?.getAttribute("feedindex"));
-        if (promotedIdx !== null) skippedIndices.add(promotedIdx);
-        unidentifiedCards.delete(card);
+        if (promotedIdx !== null) {
+          skippedIndices.add(promotedIdx);
+          unidentifiedSlots.delete(promotedIdx);
+        }
+        unidentifiedNoIndex.delete(card);
         return;
       }
-      const id = postId(card.getAttribute("permalink")) ||
-        /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
+      const permalinkId = postId(card.getAttribute("permalink"));
+      const attrId = /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
+      const idMismatch = Boolean(permalinkId && attrId && permalinkId !== attrId);
+      const id = idMismatch ? undefined : (permalinkId || attrId);
       const idx = parseFeedIndex(card.getAttribute("feedindex"));
       if (!id) {
-        // Ignore virtualized teardown of already-identified nodes only when index is absent or already captured.
-        if ((idx === null && knownCardIds.has(card)) || (idx !== null && knownPostIndices.has(idx))) {
-          unidentifiedCards.delete(card);
-          return;
+        if (idx !== null) {
+          if (!knownPostIndices.has(idx)) unidentifiedSlots.add(idx);
+        } else if (!knownCardIds.has(card)) {
+          unidentifiedNoIndex.add(card);
         }
-        unidentifiedCards.add(card);
         return;
       }
       knownCardIds.set(card, id);
-      unidentifiedCards.delete(card);
+      unidentifiedNoIndex.delete(card);
       if (idx !== null) {
         knownPostIndices.add(idx);
-        for (const pending of unidentifiedCards) {
-          if (parseFeedIndex(pending.getAttribute("feedindex")) === idx) {
-            unidentifiedCards.delete(pending);
-          }
-        }
+        unidentifiedSlots.delete(idx);
       }
       const entry = cards.get(id) ?? {
         id,
@@ -478,7 +491,7 @@
         }
       }
 
-      const unidentifiedCount = unidentifiedCards.size;
+      const unidentifiedCount = unidentifiedSlots.size + unidentifiedNoIndex.size;
       const warnings = [];
       if (entries.length > 0 && !startsAtTop) {
         if (firstIndex === null) {
