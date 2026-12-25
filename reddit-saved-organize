@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths, subreddit_key
 from reddit_saved_fs import move_exclusive, preserve_creation_time, rename_exclusive
 import reddit_saved_metadata as metadata
 
@@ -38,7 +38,7 @@ def read_mapping(path):
     folders = {}
     invalid = {}
     for name, value in entries.items():
-        key = name.casefold()
+        key = subreddit_key(name)
         if key in folders:
             invalid[key] = "Duplicate subreddit mapping."
             continue
@@ -164,7 +164,7 @@ def organize(db, queue, state, root, folders, invalid, dry_run):
 
         try:
             details = json.loads(stored_details)
-            subreddit = details["subreddit"].casefold()
+            subreddit = subreddit_key(details["subreddit"])
             if subreddit in invalid:
                 skipped[subreddit] += 1
                 continue

@@ -86,7 +86,7 @@ def backup_state(state, backup, mapping):
         staging = Path(directory)
         snapshot_archive(archive, staging / archive.name)
         inputs = {"cutoff.txt": cutoff, "picture-only-posts.txt": state / "picture-only-posts.txt",
-                  "organize.toml": mapping}
+                  "organize.toml": mapping, "paths.json": state / "paths.json"}
         inputs.update((path.name, path) for path in state.glob("queue-creation-dates-before-*.json"))
         for name, source in inputs.items():
             if source.is_file():

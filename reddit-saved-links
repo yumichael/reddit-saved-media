@@ -4,41 +4,156 @@
 import argparse
 import csv
 import json
-from pathlib import Path
+import re
 import sys
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urlsplit
 
-from reddit_saved_parser import (
-    CAPTURE_NAME,
-    POST_ID,
-    POST_PATH,
-    REDDIT_HOSTS,
-    Post,
-    SavedPage,
-    merge_captures,
-    post_reference,
-    read_capture,
-    starts_at_top,
-    stitch_captures,
-    utc_timestamp,
+
+POST_ID = re.compile(r"(?:t3_)?([a-z0-9]+)", re.IGNORECASE)
+POST_PATH = re.compile(
+    r"^/(?:(?:r|u|user)/([a-zA-Z0-9_]+)/)?(?:comments|gallery)/([a-z0-9]+)(?:/|$)",
+    re.IGNORECASE,
 )
+REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com"}
+CAPTURE_NAME = re.compile(r"reddit-saved-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z\.html")
+
+
+def utc_timestamp(value):
+    try:
+        date = datetime.fromisoformat(value or "")
+    except ValueError:
+        return ""
+    return date.astimezone(timezone.utc).isoformat() if date.tzinfo else ""
+
+
+def post_reference(value):
+    if match := POST_ID.fullmatch(value):
+        return match[1].lower(), None
+    url = urlsplit(value)
+    if url.hostname == "redd.it" and (match := POST_ID.fullmatch(url.path.strip("/"))):
+        return match[1].lower(), None
+    if url.hostname and url.hostname not in REDDIT_HOSTS:
+        return None, None
+    if match := POST_PATH.match(url.path):
+        return match[2].lower(), match[1]
+    return None, None
+
+
+@dataclass
+class Post:
+    post_id: str
+    subreddit: str
+    title: str
+    feed_index: int | None
+    kind: str
+    content_url: str
+    gallery_size: int
+    author: str
+    posted_at: str
+    captured_at: str
+    sources: list[dict] = field(default_factory=list)
+    no_media: bool = False
+    resolved_kind: str = ""
+
+    @property
+    def permalink(self):
+        return f"https://www.reddit.com/comments/{self.post_id}/"
+
+
+class SavedPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.posts = []
+        self.unidentified = 0
+        self.card = None
+        self.captured_at = ""
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "html":
+            self.captured_at = utc_timestamp(fields.get("data-captured-at"))
+        if tag == "a" and self.card and (media := fields.get("data-reddit-media")):
+            index = fields.get("data-gallery-index") or "0"
+            if index.isdecimal() and fields.get("href"):
+                self.card.sources.append({"kind": media, "index": int(index), "url": fields["href"]})
+            return
+        classes = (fields.get("class") or "").split()
+        modern = tag == "shreddit-post"
+        old = tag == "div" and {"thing", "link"}.issubset(classes)
+        if not (modern or old):
+            return
+        self.card = None
+        if fields.get("is-promoted") not in (None, "false") or any(
+            css_class in classes for css_class in ("promoted", "promotedlink")
+        ):
+            return
+
+        post_id, _ = post_reference(fields.get("post-id") or fields.get("data-fullname") or "")
+        link_id, link_subreddit = post_reference(
+            fields.get("permalink") or fields.get("data-permalink") or ""
+        )
+        if (not post_id and not link_id) or (post_id and link_id and post_id != link_id):
+            self.unidentified += 1
+            return
+        subreddit = (
+            fields.get("subreddit-prefixed-name") or fields.get("data-subreddit")
+            or link_subreddit or ""
+        ).removeprefix("r/")
+        title = " ".join((fields.get("post-title") or fields.get("data-title") or "").split())
+        index = fields.get("feedindex") or ""
+        size = fields.get("data-gallery-size") or ""
+        author = (fields.get("author") or fields.get("data-author") or "").removeprefix("u/")
+        if author != "[deleted]" and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", author):
+            author = ""
+        post = Post(
+            post_id or link_id, subreddit, title, int(index) if index.isdecimal() else None,
+            fields.get("post-type") or "", fields.get("content-href") or "",
+            int(size) if size.isdecimal() else 0,
+            author, utc_timestamp(fields.get("created-timestamp")), self.captured_at,
+            no_media=fields.get("data-no-media") == "true",
+            resolved_kind=fields.get("data-resolved-post-type") or "",
+        )
+        self.posts.append(post)
+        if modern:
+            self.card = post
+
+    def handle_endtag(self, tag):
+        if tag == "shreddit-post":
+            self.card = None
 
 
 def read_posts(paths, parser):
-    captures = []
+    posts = {}
     for path in paths:
+        page = SavedPage()
         try:
-            capture = read_capture(path)
+            page.feed(path.read_text(encoding="utf-8-sig"))
+            page.close()
         except (OSError, ValueError) as error:
-            parser.error(str(error))
-        captures.append(capture)
-        indices = sorted({post.feed_index for post in capture.posts if post.feed_index is not None})
+            parser.error(f"{path}: {error}")
+        if page.unidentified:
+            parser.error(f"{path}: couldn't identify {page.unidentified} post card(s)")
+        if not page.posts:
+            parser.error(f"{path}: no Reddit post cards found")
+        count = len({post.post_id for post in page.posts})
+        indices = sorted({post.feed_index for post in page.posts if post.feed_index is not None})
         coverage = ""
         if indices:
-            covered = set(indices) | set(capture.skipped_indices)
-            gaps = sum(1 for i in range(indices[0], indices[-1] + 1) if i not in covered)
+            gaps = indices[-1] - indices[0] + 1 - len(indices)
             coverage = f", feed positions {indices[0]}–{indices[-1]} ({gaps} gap(s))"
-        print(f"{path}: {len(capture.posts)} post(s){coverage}", file=sys.stderr)
-    return merge_captures(captures), captures
+        print(f"{path}: {count} post(s){coverage}", file=sys.stderr)
+        captured_at = ""
+        if match := CAPTURE_NAME.fullmatch(path.name):
+            day, hour, minute, second, millis = match.groups()
+            captured_at = utc_timestamp(f"{day}T{hour}:{minute}:{second}.{millis}Z")
+        for post in page.posts:
+            post.captured_at = post.captured_at or captured_at
+            posts.setdefault(post.post_id, post)
+    return posts
 
 
 def main():
@@ -51,32 +166,29 @@ def main():
     output.add_argument("--media-plan", action="store_true", help="emit post and media metadata as JSON lines")
     args = parser.parse_args()
 
-    posts, captures = read_posts(args.html, parser)
+    posts = read_posts(args.html, parser)
     first_id = next(iter(posts))
     if args.expect_first and post_reference(args.expect_first)[0] != first_id:
         parser.error(f"first captured post is {first_id}, which doesn't match --expect-first")
+    cutoff_id = None
     if args.cutoff:
         cutoff_id, _ = post_reference(args.cutoff)
         if cutoff_id not in posts:
             parser.error("cutoff post is absent from the capture")
-        if not starts_at_top(captures[0]):
-            first_index = captures[0].posts[0].feed_index
+        first_index = posts[first_id].feed_index
+        if first_index is not None and first_index > 1:
             parser.error(f"capture starts at feed position {first_index}; start from the top of Saved")
-        try:
-            selected = stitch_captures(captures, args.cutoff, validate_gaps=False).selected
-        except ValueError as error:
-            parser.error(str(error))
-    else:
-        selected = list(posts.values())
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if not args.urls and not args.media_plan:
         writer.writerow(("post_id", "subreddit", "title", "permalink"))
-    for post in selected:
+    for post in posts.values():
+        if post.post_id == cutoff_id:
+            break
         if args.urls:
             print(post.permalink)
         elif args.media_plan:
-            print(json.dumps(post.to_plan_dict(), ensure_ascii=False))
+            print(json.dumps(asdict(post) | {"permalink": post.permalink}, ensure_ascii=False))
         else:
             writer.writerow((post.post_id, post.subreddit, post.title, post.permalink))
 

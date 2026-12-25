@@ -47,6 +47,18 @@ def configured_paths(state=DEFAULT_STATE):
     return result
 
 
+def subreddit_key(name):
+    """Case-insensitive key treating r/<name> and legacy u/<name> equivalently to u_<name>."""
+    cleaned = name or ""
+    if cleaned.startswith("r/"):
+        cleaned = cleaned[2:]
+    elif cleaned.startswith("u/"):
+        cleaned = f"u_{cleaned[2:]}"
+    elif cleaned.startswith("user/"):
+        cleaned = f"u_{cleaned[5:]}"
+    return cleaned.casefold()
+
+
 def _format_subreddit_entry(name, destination=""):
     bare_key = name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else json.dumps(name, ensure_ascii=False)
     return f'{bare_key} = {json.dumps(destination, ensure_ascii=False)}'
@@ -162,7 +174,7 @@ def _parse_subreddit_section(section_body, existing):
             if len(parsed) != 1:
                 return None
             name, value = next(iter(parsed.items()))
-            key = name.casefold()
+            key = subreddit_key(name)
             if not isinstance(value, str) or key not in existing or key in parsed_entries:
                 return None
             parsed_entries[key] = (pending_comments, block)
@@ -187,7 +199,7 @@ def _parse_subreddit_section(section_body, existing):
         if len(parsed) != 1:
             return None
         name, value = next(iter(parsed.items()))
-        key = name.casefold()
+        key = subreddit_key(name)
         if not isinstance(value, str) or key not in existing or key in parsed_entries:
             return None
         parsed_entries[key] = (pending_comments, line)
@@ -275,7 +287,7 @@ def sync_mapping(path, db):
     ):
         subreddit = json.loads(details).get("subreddit") or ""
         if subreddit:
-            names.setdefault(subreddit.casefold(), subreddit)
+            names.setdefault(subreddit_key(subreddit), subreddit)
     original = path.read_text(encoding="utf-8") if path.exists() else None
     if original is None:
         content = mapping_text("", {}, names.values())
@@ -286,7 +298,7 @@ def sync_mapping(path, db):
             raise ValueError("Invalid organizer mapping root or subreddit table.")
         existing = {}
         for name, value in entries.items():
-            key = name.casefold()
+            key = subreddit_key(name)
             if not isinstance(value, str) or key in existing:
                 raise ValueError(f"Invalid or duplicate organizer mapping for {name}.")
             existing[key] = (name, value)

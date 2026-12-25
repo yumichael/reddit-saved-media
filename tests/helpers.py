@@ -82,15 +82,9 @@ def make_post_html(
     return f"<shreddit-post {attr_text}>{''.join(children)}</shreddit-post>"
 
 
-def make_capture_html(cards, *, captured_at="2026-12-24T12:00:00.000Z", skipped_indices=()):
+def make_capture_html(cards, *, captured_at="2026-12-24T12:00:00.000Z"):
     """Wrap <shreddit-post> card strings in a captured HTML document."""
-    attrs = []
-    if captured_at:
-        attrs.append(f'data-captured-at="{escape(captured_at, quote=True)}"')
-    if skipped_indices:
-        joined = ",".join(str(i) for i in skipped_indices)
-        attrs.append(f'data-skipped-indices="{joined}"')
-    attr = (" " + " ".join(attrs)) if attrs else ""
+    attr = f' data-captured-at="{escape(captured_at, quote=True)}"' if captured_at else ""
     body = "\n".join(cards)
     return (
         f"<!doctype html>\n<html{attr}><head><title>Captured Reddit Saved posts</title></head>"

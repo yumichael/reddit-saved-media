@@ -238,14 +238,15 @@ def test_filename_truncation_respects_headroom_and_grapheme_boundaries():
     ri_count = sum(1 for ch in stem if 0x1F1E6 <= ord(ch) <= 0x1F1FF)
     assert ri_count % 2 == 0
 
-    # Short titles with trailing skin-tone modifiers, combining marks, or ZWJ emoji stay intact.
-    for short in ("Nice 👍🏽", "Hindi कि", "Family 👨‍👩‍👧‍👦", "Flag 🇺🇸"):
+    # Short titles with trailing skin-tone modifiers, combining marks, conjuncts, or flags stay intact.
+    for short in ("Nice 👍🏽", "Hindi कि", "Conjunct क्ष", "Family 👨‍👩‍👧‍👦", "Flag 🇺🇸", "Scotland 🏴󠁧󠁢󠁳󠁣󠁴󠁿"):
         short_name = metadata.filename_for(base | {"title": short}, ".jpg")
         assert short_name.endswith(f" {short}.jpg")
 
-    # Truncating right inside a ZWJ family sequence drops the whole sequence cleanly.
+    # Truncating inside a ZWJ sequence, Indic conjunct, or subdivision flag drops the whole cluster cleanly.
     prefix_len = len(metadata.filename_for(base | {"title": "x"}, ".jpg").encode("utf-8")) - 1
     room = metadata.MAX_FILENAME_BYTES - prefix_len
-    pad = "a" * (room - 10)  # Leaves 10 bytes, less than the 25-byte 👨‍👩‍👧‍👦 ZWJ cluster.
-    cut_name = metadata.filename_for(base | {"title": pad + "👨‍👩‍👧‍👦"}, ".jpg")
-    assert cut_name.endswith(f" {pad}.jpg")
+    for cluster in ("👨‍👩‍👧‍👦", "क्ष", "🏴󠁧󠁢󠁳󠁣󠁴󠁿"):
+        pad = "a" * (room - len(cluster.encode("utf-8")) + 1)
+        cut_name = metadata.filename_for(base | {"title": pad + cluster}, ".jpg")
+        assert cut_name.endswith(f" {pad}.jpg")

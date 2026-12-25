@@ -163,7 +163,16 @@ def _grapheme_clusters(text):
         while i < length:
             ch = text[i]
             c = ord(ch)
-            if unicodedata.category(ch).startswith("M") or ch in {"\ufe0e", "\ufe0f"} or 0x1F3FB <= c <= 0x1F3FF:
+            if (
+                unicodedata.category(ch).startswith("M")
+                or ch in {"\ufe0e", "\ufe0f"}
+                or 0x1F3FB <= c <= 0x1F3FF
+                or 0xE0020 <= c <= 0xE007F
+            ):
+                # Indic virama (canonical combining class 9) joins the following consonant into one conjunct.
+                if unicodedata.combining(ch) == 9 and i + 1 < length:
+                    i += 2
+                    continue
                 i += 1
                 continue
             if ch == "\u200d" and i + 1 < length:
