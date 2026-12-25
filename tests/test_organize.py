@@ -228,3 +228,28 @@ def test_sync_mapping_handles_quoted_or_spaced_headers_and_rejects_inline_table(
         with pytest.raises(ValueError, match="Unsupported subreddits table syntax"):
             config.sync_mapping(workspace["mapping"], db)
 
+
+def test_sync_mapping_ignores_bracket_lines_inside_multiline_strings(workspace):
+    workspace["mapping"].write_text(
+        'root = """\n[subreddits]\n~/gdrive/Media"""\n\n'
+        '[subreddits]\n'
+        'zebra = """\n[Art]/Zebra"""\n\n'
+        '[extra]\n'
+        'keep = true\n',
+        encoding="utf-8",
+    )
+    _seed_archive_item(workspace, "p1", "apple", "f1.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    assert workspace["mapping"].read_text(encoding="utf-8") == (
+        'root = """\n[subreddits]\n~/gdrive/Media"""\n\n'
+        '[subreddits]\n'
+        'apple = ""\n'
+        'zebra = """\n[Art]/Zebra"""\n\n'
+        '[extra]\n'
+        'keep = true\n'
+    )
+

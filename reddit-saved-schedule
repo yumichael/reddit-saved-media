@@ -114,9 +114,10 @@ def main():
                     archive = args.state / "archive.sqlite3"
                     if archive.is_file() and args.queue.is_dir():
                         with closing(sqlite3.connect(archive)) as db:
-                            recovered = metadata.publish_pending(db, args.state / "staging", args.queue)
-                            recovered += metadata.publish_renames(db, args.queue)
-                            if recovered:
+                            before_changes = db.total_changes
+                            metadata.publish_pending(db, args.state / "staging", args.queue)
+                            metadata.publish_renames(db, args.queue)
+                            if db.total_changes > before_changes:
                                 metadata.create_tables(db)
                                 metadata.export_index(db, args.state)
                                 try:

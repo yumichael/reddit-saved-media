@@ -39,8 +39,75 @@ def mapping_text(root, destinations, subreddits):
 
 
 SUBREDDITS_HEADER = re.compile(
-    r"""(?m)^[ \t]*\[[ \t]*(?:subreddits|"subreddits"|'subreddits')[ \t]*\][ \t]*(?:#.*)?$"""
+    r"""^[ \t]*\[[ \t]*(?:subreddits|"subreddits"|'subreddits')[ \t]*\][ \t]*(?:#.*)?$"""
 )
+
+
+def _advance_toml_string_state(line, multiline_quote):
+    i = 0
+    length = len(line)
+    while i < length:
+        if multiline_quote is not None:
+            if multiline_quote == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(multiline_quote, i):
+                quote_char = multiline_quote[0]
+                run = 0
+                while i + run < length and line[i + run] == quote_char:
+                    run += 1
+                i += run
+                multiline_quote = None
+                continue
+            i += 1
+            continue
+        char = line[i]
+        if char == "#":
+            break
+        if line.startswith('"""', i):
+            multiline_quote = '"""'
+            i += 3
+        elif line.startswith("'''", i):
+            multiline_quote = "'''"
+            i += 3
+        elif char == '"':
+            i += 1
+            while i < length and line[i] != '"':
+                i += 2 if line[i] == "\\" else 1
+            i += 1
+        elif char == "'":
+            i += 1
+            while i < length and line[i] != "'":
+                i += 1
+            i += 1
+        else:
+            i += 1
+    return multiline_quote
+
+
+def _find_subreddits_section(original):
+    multiline_quote = None
+    offset = 0
+    header_end = None
+    section_start = None
+    section_end = len(original)
+
+    for line in original.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if multiline_quote is None:
+            if header_end is None:
+                if SUBREDDITS_HEADER.fullmatch(stripped):
+                    header_end = offset + len(stripped)
+                    section_start = offset + len(line)
+            elif stripped.lstrip().startswith("["):
+                section_end = offset
+                break
+        multiline_quote = _advance_toml_string_state(line, multiline_quote)
+        offset += len(line)
+
+    if header_end is None:
+        return None
+    return header_end, section_start, section_end
 
 
 def _parse_subreddit_section(section_body, existing):
@@ -120,8 +187,8 @@ def _render_subreddit_section(top_blocks, entry_map, detached_blocks):
 
 
 def _sync_subreddits(original, existing, missing, has_subreddits_key):
-    header = SUBREDDITS_HEADER.search(original)
-    if not header:
+    bounds = _find_subreddits_section(original)
+    if bounds is None:
         if has_subreddits_key:
             if not missing:
                 return original
@@ -134,14 +201,9 @@ def _sync_subreddits(original, existing, missing, has_subreddits_key):
         sep = "" if not original or original.endswith("\n\n") else ("\n" if original.endswith("\n") else "\n\n")
         return f"{original}{sep}[subreddits]\n" + "\n".join(additions) + "\n"
 
-    after_header = original[header.end():]
-    next_table = re.search(r"(?m)^[ \t]*\[", after_header)
-    section_raw = after_header[:next_table.start()] if next_table else after_header
-    after = after_header[next_table.start():] if next_table else ""
-    section_body = (
-        section_raw[2:] if section_raw.startswith("\r\n")
-        else (section_raw[1:] if section_raw.startswith("\n") else section_raw)
-    )
+    header_end, section_start, section_end = bounds
+    section_body = original[section_start:section_end]
+    after = original[section_end:]
 
     parsed = _parse_subreddit_section(section_body, existing)
     if parsed is None:
@@ -157,7 +219,7 @@ def _sync_subreddits(original, existing, missing, has_subreddits_key):
         parsed_entries[key] = ([], _format_subreddit_entry(name, ""))
     rendered = _render_subreddit_section(top_blocks, parsed_entries, detached_blocks)
 
-    prefix = original[:header.end()]
+    prefix = original[:header_end]
     if after:
         return f"{prefix}\n{rendered}\n\n{after}" if rendered else f"{prefix}\n\n{after}"
     return f"{prefix}\n{rendered}\n" if rendered else f"{prefix}\n"

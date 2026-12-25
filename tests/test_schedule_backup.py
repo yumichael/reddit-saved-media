@@ -161,3 +161,38 @@ def test_schedule_idle_run_drains_pending_staging_and_refreshes_exports_before_b
     with zipfile.ZipFile(latest_zip) as zf:
         assert 'origami = ""' in zf.read("organize.toml").decode("utf-8")
 
+
+def test_schedule_idle_run_refreshes_exports_when_db_only_recovery_finalizes_rows(workspace, stub_tools):
+    import json
+    import reddit_saved_metadata as metadata
+
+    # Simulate a crash after the file was moved to queue (or renamed) but before SQLite committed.
+    fname = "r_generative u_alice posted-2026-11-17 id-p2 single downloaded-2026-12-24 image-1x1 Wave.png"
+    (workspace["queue"] / fname).write_bytes(b"already-in-queue")
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (post_id, item))")
+        metadata.create_tables(db)
+        db.execute("INSERT INTO media VALUES ('p2', 0, ?, 1)", (fname,))
+        metadata.write_metadata(db, {"post_id": "p2", "item": 0, "subreddit": "generative", "title": "Wave"})
+    (workspace["state"] / "cutoff.txt").write_text("p2\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    index_lines = [
+        json.loads(line)
+        for line in (workspace["state"] / "media-metadata.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["filename"] for r in index_lines] == [fname]
+    assert 'generative = ""' in workspace["mapping"].read_text(encoding="utf-8")
+    with zipfile.ZipFile(workspace["backup"] / backup.LATEST) as zf:
+        assert 'generative = ""' in zf.read("organize.toml").decode("utf-8")
+
