@@ -1,5 +1,6 @@
 """Inspect downloaded files and keep their names and metadata in the archive."""
 
+import filecmp
 import json
 import re
 import subprocess
@@ -7,6 +8,12 @@ import tempfile
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+
+from reddit_saved_fs import move_exclusive, preserve_creation_time
+
+
+class PublishError(OSError):
+    """Raised when a staged media file cannot be published into the queue."""
 
 
 def inspect_file(path, post_kind, ffmpeg):
@@ -142,7 +149,49 @@ def write_metadata(db, details):
     )
 
 
+def publish_pending(db, staging, queue):
+    """Move any staged media rows (pending = 1) into the queue without overwriting."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media'").fetchone():
+        return 0
+    count = 0
+    for post_id, index, filename in db.execute(
+        "SELECT post_id, item, filename FROM media WHERE pending = 1"
+    ).fetchall():
+        pending = staging / filename
+        if pending.exists():
+            destination = queue / filename
+            try:
+                move_exclusive(pending, destination)
+            except FileExistsError as error:
+                try:
+                    if (
+                        not destination.is_symlink()
+                        and destination.is_file()
+                        and not pending.is_symlink()
+                        and pending.is_file()
+                        and filecmp.cmp(pending, destination, shallow=False)
+                    ):
+                        preserve_creation_time(pending, destination)
+                        pending.unlink()
+                    else:
+                        raise PublishError(f"Queue filename already exists: {filename}") from error
+                except PublishError:
+                    raise
+                except OSError as inner_error:
+                    raise PublishError(f"Could not reconcile {filename} in queue: {inner_error}") from inner_error
+            except OSError as error:
+                raise PublishError(f"Could not publish {filename} to queue: {error}") from error
+            count += 1
+        # A missing staging file means the move already ran. Finder may have
+        # moved the completed file again before SQLite was updated.
+        with db:
+            db.execute("UPDATE media SET pending = 0 WHERE post_id = ? AND item = ?", (post_id, index))
+    return count
+
+
 def publish_renames(db, queue):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_renames'").fetchone():
+        return 0
     count = 0
     for post_id, index, origin, destination in db.execute(
         "SELECT m.post_id, m.item, m.filename, r.destination "

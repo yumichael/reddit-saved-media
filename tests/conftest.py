@@ -64,8 +64,12 @@ if "-J" in args:
         sys.exit(1)
     formats = [
         {{"format_id": "v720", "url": url, "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "tbr": 1500}},
-        {{"format_id": "a128", "url": url, "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "abr": 128}},
     ]
+    dash_video_only = os.environ.get("STUB_DASH_VIDEO_ONLY") == "1"
+    if not (dash_video_only and url.endswith(".mpd")):
+        formats.append(
+            {{"format_id": "a128", "url": url, "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "abr": 128}}
+        )
     print(json.dumps({{"id": "stub", "title": "stub", "formats": formats}}))
     sys.exit(0)
 

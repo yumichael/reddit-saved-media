@@ -212,3 +212,182 @@ def test_unresolved_post_retried_and_cleared_when_later_capture_resolves(workspa
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
         assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == []
         assert db.execute("SELECT COUNT(*) FROM media WHERE post_id = 'g1'").fetchone()[0] == 2
+
+
+def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html([
+            make_post_html("mm1", feed_index=1, post_type="multi_media", content_href="https://v.redd.it/mm1"),
+            make_post_html("gif1", feed_index=2, post_type="gif", content_href="https://v.redd.it/gif1"),
+            make_post_html(
+                "xp1",
+                feed_index=3,
+                post_type="crosspost",
+                content_href="https://v.redd.it/xp1",
+                extra_attrs={"data-resolved-post-type": "video"},
+            ),
+            make_post_html("pic1", feed_index=4, post_type="video", content_href="https://v.redd.it/pic1"),
+        ]),
+        encoding="utf-8",
+    )
+    (workspace["state"] / "picture-only-posts.txt").write_text("pic1\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    queued = {p.name.split(" ", 7)[3]: p.name for p in workspace["queue"].iterdir()}
+    assert "audio1" in queued["id-xp1"]
+    assert "audio1" in queued["id-mm1"]
+    assert "audio0" in queued["id-gif1"]
+    assert "audio0" in queued["id-pic1"]
+
+    # Verify yt-dlp uses --fragment-retries 2 and skips redundant HLS probe once DASH succeeds.
+    yt_calls = [c["args"] for c in stub_tools["calls"]() if c["tool"] == "yt-dlp"]
+    probe_urls = [args[-1] for args in yt_calls if "-J" in args]
+    assert len(probe_urls) == 4
+    assert all(url.endswith("/DASHPlaylist.mpd") for url in probe_urls)
+    assert all("--fragment-retries" in args and args[args.index("--fragment-retries") + 1] == "2" for args in yt_calls)
+
+
+def test_publish_error_aborts_batch_without_cascading_failures(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html([
+            make_post_html("p2", feed_index=1, title="Second"),
+            make_post_html("p1", feed_index=2, title="First"),
+        ]),
+        encoding="utf-8",
+    )
+    # Pre-create the exact destination filename for p1 so publish_pending hits FileExistsError.
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    collision = workspace["queue"] / f"r_origami u_alice posted-2026-11-17 id-p1 single downloaded-{today} image-1x1 First.png"
+    collision.write_bytes(b"preexisting")
+
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 1
+    assert "Aborting batch after queue publish error" in res.stdout
+
+    # Only p1 was attempted; p2 was never downloaded and neither item was blamed in failures.
+    gdl_calls = [c["args"][-1] for c in stub_tools["calls"]() if c["tool"] == "gallery-dl"]
+    assert gdl_calls == ["https://i.redd.it/p1.png"]
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT * FROM failures").fetchall() == []
+        assert db.execute("SELECT post_id, pending FROM media").fetchall() == [("p1", 1)]
+
+
+def test_corrupted_backoff_file_is_ignored_and_cleaned(workspace, stub_tools):
+    (workspace["state"] / "backoff-until").write_text("not-a-number\n", encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not (workspace["state"] / "backoff-until").exists()
+    assert len(list(workspace["queue"].iterdir())) == 1
+
+
+def test_incomplete_capture_does_not_shadow_known_source_for_crosspost():
+    known = {
+        "orig1": _post("orig1", kind="video", content_url="https://v.redd.it/orig1"),
+    }
+    incomplete_orig = _post("orig1", kind="video", content_url="")
+    xp = _post("xp1", kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/orig1/slug/")
+    ready, unresolved, _ = dl_mod.plan_items([xp, incomplete_orig], [xp, incomplete_orig], known)
+    assert unresolved == {}
+    by_post = {post["post_id"]: post for post, _, _ in ready}
+    assert by_post["xp1"]["content_url"] == "https://v.redd.it/orig1"
+    assert by_post["xp1"]["resolved_kind"] == "video"
+
+
+def test_invalid_organize_toml_returns_needs_review_not_fatal(workspace, stub_tools):
+    workspace["mapping"].write_text('root = "unclosed\n[subreddits]\n', encoding="utf-8")
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 3
+    assert "Could not update organizer subreddit mapping" in res.stdout
+    assert len(list(workspace["queue"].iterdir())) == 1
+
+
+def test_video_probes_hls_when_dash_lacks_audio_and_uses_video_fallback(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html([
+            make_post_html("gif1", feed_index=1, post_type="gif", content_href="https://v.redd.it/gif1"),
+            make_post_html("vid1", feed_index=2, post_type="video", content_href="https://v.redd.it/vid1"),
+        ]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](STUB_DASH_VIDEO_ONLY="1"),
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    yt_calls = [c["args"] for c in stub_tools["calls"]() if c["tool"] == "yt-dlp"]
+    probe_urls = [args[-1] for args in yt_calls if "-J" in args]
+    # vid1 probes both DASH and HLS because DASH lacked audio; gif1 stops after DASH.
+    assert "https://v.redd.it/vid1/DASHPlaylist.mpd" in probe_urls
+    assert "https://v.redd.it/vid1/HLSPlaylist.m3u8" in probe_urls
+    assert "https://v.redd.it/gif1/DASHPlaylist.mpd" in probe_urls
+    assert "https://v.redd.it/gif1/HLSPlaylist.m3u8" not in probe_urls
+
+    dl_selectors = [args[args.index("-f") + 1] for args in yt_calls if "--load-info-json" in args]
+    assert "bv*+ba/b/bv*" in dl_selectors
+    assert "bv[acodec=none]/bv*" in dl_selectors
+
+
+def test_rename_queued_returns_needs_review_on_invalid_mapping(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1, author="")]), encoding="utf-8")
+    cmd_base = [
+        DOWNLOAD_SCRIPT, "--interval", "0",
+        "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+    ]
+    assert subprocess.run([*cmd_base, "--all", capture], env=stub_tools["env"](), capture_output=True).returncode == 0
+
+    # Corrupt organize.toml and run --rename-queued with updated author metadata.
+    workspace["mapping"].write_text('root = "broken\n', encoding="utf-8")
+    updated = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    updated.write_text(make_capture_html([make_post_html("p1", feed_index=1, author="alice")]), encoding="utf-8")
+    res = subprocess.run([*cmd_base, "--rename-queued", updated], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res.returncode == 3
+    assert "Could not update organizer subreddit mapping" in res.stdout
+    assert any("u_alice" in p.name for p in workspace["queue"].iterdir())
+

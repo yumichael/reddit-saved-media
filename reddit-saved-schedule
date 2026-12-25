@@ -2,6 +2,7 @@
 """Process a new local Reddit Saved capture after a cutoff has been set."""
 
 import argparse
+from contextlib import closing
 import fcntl
 import json
 import os
@@ -11,8 +12,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE
+from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
 from reddit_saved_backup import backup_state
+import reddit_saved_metadata as metadata
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -109,6 +111,20 @@ def main():
             try:
                 with (args.state / "run.lock").open("a") as run_lock:
                     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    archive = args.state / "archive.sqlite3"
+                    if archive.is_file() and args.queue.is_dir():
+                        with closing(sqlite3.connect(archive)) as db:
+                            before_changes = db.total_changes
+                            metadata.publish_pending(db, args.state / "staging", args.queue)
+                            metadata.publish_renames(db, args.queue)
+                            if db.total_changes > before_changes:
+                                metadata.create_tables(db)
+                                metadata.export_index(db, args.state)
+                                try:
+                                    if sync_mapping(mapping, db):
+                                        log("Updated organizer subreddit mapping")
+                                except (OSError, ValueError) as error:
+                                    log(f"Could not update organizer subreddit mapping: {error}")
                     if backup_state(args.state, args.inbox.parent / "Backup", mapping):
                         log("Updated personal state backup")
             except BlockingIOError:

@@ -120,3 +120,136 @@ def test_create_mapping_does_not_overwrite_existing(tmp_path):
     mapping.write_text('root = "/custom"\n[subreddits]\n', encoding="utf-8")
     assert config.create_mapping(mapping) is False
     assert "/custom" in mapping.read_text(encoding="utf-8")
+
+
+def test_sync_mapping_sorts_alphabetically_and_preserves_entries_and_comments(workspace):
+    initial = (
+        '# My personal header\n'
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Section-wide note\n\n'
+        '# Keep attached to preconfigured\n'
+        'preconfigured = "Art/Pre" # inline note\n\n'
+        '# Detached middle note\n\n'
+        'blank_kept = ""\n'
+        'Origami = "Art/Origami"\n'
+        '# Trailing note\n\n'
+        '[extra]\n'
+        'keep = true\n'
+    )
+    workspace["mapping"].write_text(initial, encoding="utf-8")
+    _seed_archive_item(workspace, "p1", "origami", "f1.png")
+    _seed_archive_item(workspace, "p2", "generative", "f2.png")
+    _seed_archive_item(workspace, "p3", "3DPrinting", "f3.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        # Second sync is idempotent.
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    expected = (
+        '# My personal header\n'
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Section-wide note\n\n'
+        '3DPrinting = ""\n'
+        'blank_kept = ""\n'
+        'generative = ""\n'
+        'Origami = "Art/Origami"\n'
+        '# Keep attached to preconfigured\n'
+        'preconfigured = "Art/Pre" # inline note\n\n'
+        '# Detached middle note\n\n'
+        '# Trailing note\n\n'
+        '[extra]\n'
+        'keep = true\n'
+    )
+    assert workspace["mapping"].read_text(encoding="utf-8") == expected
+
+
+def test_sync_mapping_resorts_out_of_order_entries_without_new_downloads(workspace):
+    workspace["mapping"].write_text(
+        'root = "~/gdrive/Media"\n\n[subreddits]\nzebra = "Animals/Zebra"\nApple = "Food/Apple"\n',
+        encoding="utf-8",
+    )
+    _seed_archive_item(workspace, "p1", "apple", "f1.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    assert workspace["mapping"].read_text(encoding="utf-8") == (
+        'root = "~/gdrive/Media"\n\n[subreddits]\nApple = "Food/Apple"\nzebra = "Animals/Zebra"\n'
+    )
+
+
+def test_sync_mapping_preserves_comments_with_multiline_values(workspace):
+    workspace["mapping"].write_text(
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Top note\n\n'
+        '# Keep with zebra\n'
+        'zebra = """\nAnimals/Zebra"""\n\n'
+        '# Trailing note\n',
+        encoding="utf-8",
+    )
+    _seed_archive_item(workspace, "p1", "apple", "f1.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    assert workspace["mapping"].read_text(encoding="utf-8") == (
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Top note\n\n'
+        'apple = ""\n'
+        '# Keep with zebra\n'
+        'zebra = """\nAnimals/Zebra"""\n\n'
+        '# Trailing note\n'
+    )
+
+
+def test_sync_mapping_handles_quoted_or_spaced_headers_and_rejects_inline_table(workspace):
+    import pytest
+
+    for header in ("[ subreddits ]", '["subreddits"]', "['subreddits']"):
+        workspace["mapping"].write_text(f'root = "~/gdrive/Media"\n\n{header}\nzebra = "Z"\n', encoding="utf-8")
+        db_path = workspace["state"] / "archive.sqlite3"
+        db_path.unlink(missing_ok=True)
+        _seed_archive_item(workspace, "p1", "apple", "f1.png")
+        with sqlite3.connect(db_path) as db:
+            assert config.sync_mapping(workspace["mapping"], db) is True
+        assert workspace["mapping"].read_text(encoding="utf-8") == (
+            f'root = "~/gdrive/Media"\n\n{header}\napple = ""\nzebra = "Z"\n'
+        )
+
+    workspace["mapping"].write_text('root = "~/gdrive/Media"\nsubreddits = { zebra = "Z" }\n', encoding="utf-8")
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        with pytest.raises(ValueError, match="Unsupported subreddits table syntax"):
+            config.sync_mapping(workspace["mapping"], db)
+
+
+def test_sync_mapping_ignores_bracket_lines_inside_multiline_strings(workspace):
+    workspace["mapping"].write_text(
+        'root = """\n[subreddits]\n~/gdrive/Media"""\n\n'
+        '[subreddits]\n'
+        'zebra = """\n[Art]/Zebra"""\n\n'
+        '[extra]\n'
+        'keep = true\n',
+        encoding="utf-8",
+    )
+    _seed_archive_item(workspace, "p1", "apple", "f1.png")
+
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert config.sync_mapping(workspace["mapping"], db) is True
+        assert config.sync_mapping(workspace["mapping"], db) is False
+
+    assert workspace["mapping"].read_text(encoding="utf-8") == (
+        'root = """\n[subreddits]\n~/gdrive/Media"""\n\n'
+        '[subreddits]\n'
+        'apple = ""\n'
+        'zebra = """\n[Art]/Zebra"""\n\n'
+        '[extra]\n'
+        'keep = true\n'
+    )
+
