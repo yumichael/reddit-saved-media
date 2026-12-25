@@ -2,6 +2,7 @@
 """Queue source media from a local Reddit Saved capture."""
 
 import argparse
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -128,7 +129,7 @@ def validate_sources(sources):
     raise ValueError("conflicting source links for a media item")
 
 
-def resolve_crosspost(post, by_id, visited=frozenset()):
+def resolve_crosspost(post, by_id, visited=frozenset(), *, _cache_ids=frozenset(), _used_cache=None):
     if post["kind"] != "crosspost" or post["post_id"] in visited or confirmed_empty(post):
         return post
     try:
@@ -140,14 +141,25 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
     if url.hostname not in {None, "www.reddit.com", "reddit.com"}:
         return post
     match = re.search(r"/(?:comments|gallery)/([a-z0-9]+)(?:/|$)", url.path, re.I)
-    original = by_id.get(match[1].lower()) if match else None
+    target_id = match[1].lower() if match else None
+    original = by_id.get(target_id) if target_id else None
     if original:
-        original = resolve_crosspost(original, by_id, visited | {post["post_id"]})
+        sub_used = [False]
+        original = resolve_crosspost(
+            original,
+            by_id,
+            visited | {post["post_id"]},
+            _cache_ids=_cache_ids,
+            _used_cache=sub_used,
+        )
         try:
             items = media_for(original)
         except ValueError:
             return post
+        origin_from_cache = target_id in _cache_ids or sub_used[0]
         if items:
+            if origin_from_cache and _used_cache is not None:
+                _used_cache[0] = True
             resolved_kind = original.get("resolved_kind") or original["kind"]
             return post | {
                 "content_url": original["content_url"],
@@ -156,6 +168,8 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
                 "resolved_kind": resolved_kind,
             }
         if confirmed_empty(original) and not has_media_evidence(post):
+            if origin_from_cache and _used_cache is not None:
+                _used_cache[0] = True
             return post | {
                 "content_url": original["content_url"],
                 "sources": [],
@@ -168,6 +182,8 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
             and original["content_url"]
             and not has_media_evidence(post)
         ):
+            if origin_from_cache and _used_cache is not None:
+                _used_cache[0] = True
             return post | {
                 "content_url": original["content_url"],
                 "sources": [],
@@ -323,17 +339,23 @@ def _is_imgur_removed_placeholder(source_url, path, details):
     return hashlib.sha256(path.read_bytes()).hexdigest() in IMGUR_REMOVED_SHA256S
 
 
-def plan_items(posts, known_sources=None):
+def plan_items(posts, known_sources=None, *, cache_hits=None):
     known_sources = known_sources or {}
     by_id = dict(known_sources)
+    from_cache_ids = set(known_sources)
     for post in posts:
         post_id = post["post_id"]
         if post_id not in by_id:
             by_id[post_id] = post
             continue
         try:
-            if media_for(post) or confirmed_empty(post):
+            if (
+                media_for(post)
+                or confirmed_empty(post)
+                or ((post["kind"] == "link" or confirmed_external_link(post)) and post["content_url"] and not has_media_evidence(post))
+            ):
                 by_id[post_id] = post
+                from_cache_ids.discard(post_id)
         except ValueError:
             pass
     ready = []
@@ -342,23 +364,33 @@ def plan_items(posts, known_sources=None):
     skipped_links = 0
     # Captures list the newest saved posts first; download in reverse post order.
     for post in reversed(posts):
-        post = resolve_crosspost(post, by_id)
+        used_cache = [False]
+        post = resolve_crosspost(post, by_id, _cache_ids=from_cache_ids, _used_cache=used_cache)
         try:
             items = media_for(post)
         except ValueError as error:
             cached = known_sources.get(post["post_id"])
             if cached and not ((confirmed_empty(cached) or confirmed_external_link(cached)) and has_media_evidence(post)):
-                post = post | {
+                candidate = post | {
                     field: cached[field]
                     for field in ("kind", "content_url", "sources", "gallery_size")
                 }
-                post["resolved_kind"] = cached.get("resolved_kind", "")
-                post["no_media"] = cached.get("no_media", False)
-                items = media_for(post)
+                candidate["resolved_kind"] = cached.get("resolved_kind", "")
+                candidate["no_media"] = cached.get("no_media", False)
+                try:
+                    items = media_for(candidate)
+                except ValueError as cache_error:
+                    unresolved[post["post_id"]] = str(cache_error)
+                    note(f"https://www.reddit.com/comments/{post['post_id']}/ {cache_error}")
+                    continue
+                post = candidate
+                used_cache[0] = True
             else:
                 unresolved[post["post_id"]] = str(error)
                 note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
                 continue
+        if used_cache[0] and cache_hits is not None:
+            cache_hits.add(post["post_id"])
         if items or confirmed_empty(post) or confirmed_external_link(post):
             resolved[post["post_id"]] = post
         if not items and (post["kind"] == "link" or confirmed_external_link(post)) and post["content_url"]:
@@ -367,6 +399,77 @@ def plan_items(posts, known_sources=None):
     extra = f", {skipped_links} external link post(s) skipped" if skipped_links else ""
     note(f"{len(ready)} source items ready, {len(unresolved)} posts with missing source metadata{extra}")
     return ready, unresolved, resolved
+
+
+def _read_dry_run_archive(state):
+    """Read known_sources, archived media keys, and failure counts read-only without run.lock."""
+    archive = Path(state).expanduser() / "archive.sqlite3"
+    if not archive.exists():
+        return False, {}, set(), {}
+
+    known_sources = {}
+    archived_keys = set()
+    failure_attempts = {}
+    required_cache_keys = {"post_id", "kind", "content_url", "sources", "gallery_size"}
+    uri = f"{archive.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+        db.execute("BEGIN")
+        try:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "resolved_sources" in tables:
+                for post_id, raw_details in db.execute("SELECT post_id, details FROM resolved_sources"):
+                    try:
+                        parsed = json.loads(raw_details)
+                    except ValueError:
+                        continue
+                    if isinstance(parsed, dict) and required_cache_keys <= parsed.keys():
+                        known_sources[post_id] = parsed
+            if "media" in tables:
+                archived_keys = {(post_id, item) for post_id, item in db.execute("SELECT post_id, item FROM media")}
+            if "failures" in tables:
+                failure_attempts = {
+                    (post_id, item): attempts
+                    for post_id, item, attempts in db.execute("SELECT post_id, item, attempts FROM failures")
+                }
+        finally:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+    return True, known_sources, archived_keys, failure_attempts
+
+
+def run_dry_run(posts, state):
+    """Inspect a capture read-only against archive.sqlite3 (if present) and report item counts."""
+    try:
+        archive_exists, known_sources, archived_keys, failure_attempts = _read_dry_run_archive(state)
+    except (OSError, sqlite3.Error) as error:
+        note(f"Could not read archive for dry-run: {error}")
+        return 1
+
+    cache_hits = set()
+    ready, unresolved, _ = plan_items(posts, known_sources, cache_hits=cache_hits)
+    new_items = 0
+    retry_items = 0
+    archived_items = 0
+    exhausted_items = 0
+    for post, index, _ in ready:
+        key = (post["post_id"], index)
+        if key in archived_keys:
+            archived_items += 1
+        elif failure_attempts.get(key, 0) >= 3:
+            exhausted_items += 1
+        else:
+            new_items += 1
+            if key in failure_attempts:
+                retry_items += 1
+
+    scope = "against archive" if archive_exists else "no archive yet"
+    retry_note = f" ({retry_items} retry)" if retry_items else ""
+    note(
+        f"Dry run ({scope}): {new_items} new item(s) to download{retry_note}, "
+        f"{archived_items} already archived, {exhausted_items} exhausted failure(s), "
+        f"{len(cache_hits)} post(s) resolved from archive cache, {len(unresolved)} unresolved post(s)"
+    )
+    return int(bool(unresolved))
 
 
 def read_backoff(path):
@@ -419,6 +522,8 @@ def main():
             )
     elif not args.capture:
         parser.error("the following arguments are required: capture")
+    if args.dry_run and args.rename_queued:
+        parser.error("--dry-run cannot be combined with --rename-queued")
 
     posts = []
     supplemental = []
@@ -430,8 +535,7 @@ def main():
             note(f"Invalid capture: {error}")
             return 1
         if args.dry_run:
-            ready, unresolved, _ = plan_items(posts)
-            return int(bool(unresolved))
+            return run_dry_run(posts, args.state)
 
     try:
         saved_paths = configured_paths(args.state)

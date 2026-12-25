@@ -39,7 +39,7 @@ launchctl kickstart "gui/$(id -u)/local.reddit-saved-media"
 
 The archive tracks `coverage_state` (the latest top-of-feed post ID and capture timestamp) and `coverage_gaps` (`(newer_post_id, older_post_id)` pairs). If a top-of-feed capture stops before overlapping the previous top post or contains an internal feed gap, the scheduler still archives every captured post, records the open gap in `archive.sqlite3`, and logs a prominent warning. Later captures (from the top or mid-feed) automatically shrink or close open gaps whenever contiguous runs bridge them.
 
-To check a capture without downloading, run the downloader in dry-run mode:
+To preview what a capture would download without modifying state or acquiring `run.lock`, run the downloader in dry-run mode. When `archive.sqlite3` exists, it opens the archive read-only and reports new items to download (including queued retries), already-archived items, exhausted failures, posts recovered from `resolved_sources`, and unresolved posts:
 
 ```sh
 ./reddit-saved-download --dry-run "/path/to/reddit-saved-capture.json"
