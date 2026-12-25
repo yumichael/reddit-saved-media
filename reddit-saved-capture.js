@@ -248,8 +248,12 @@
           }
           const source = {attributes: Object.fromEntries([...card.attributes].map(attr => [attr.name, attr.value])), gallerySize: 0, sources: new Map()};
           captureMedia(card, source);
-          if (!entry.gallerySize && !entry.sources.size &&
-              (confirmedTextOnly(card, source) || confirmedRemovedWithoutMedia(card, source))) {
+          if (!entry.gallerySize && !entry.sources.size && confirmedTextOnly(card, source)) {
+            a["data-no-media"] = "true";
+            continue;
+          }
+          if (!entry.sources.size && confirmedRemovedWithoutMedia(card, source)) {
+            entry.gallerySize = 0;
             a["data-no-media"] = "true";
             continue;
           }
@@ -283,9 +287,22 @@
       return {recovered: needed.length - remaining - noMedia, noMedia, remaining, blocked};
     }
 
+    const nonPostSelectors = "shreddit-ad-post, shreddit-comment, shreddit-profile-comment";
+
     function recordSkipped(element) {
-      const index = element.getAttribute?.("feedindex");
+      let target = element;
+      if (!target.hasAttribute?.("feedindex")) {
+        const wrapper = target.closest?.("[feedindex]");
+        if (wrapper && !wrapper.querySelector("shreddit-post")) target = wrapper;
+      }
+      const index = target?.getAttribute?.("feedindex");
       if (/^\d+$/.test(index ?? "")) skippedIndices.add(Number(index));
+    }
+
+    function isNonPostSlot(element) {
+      return Boolean(element.matches?.(nonPostSelectors)) &&
+        !element.closest("shreddit-post") &&
+        !element.querySelector("shreddit-post");
     }
 
     function collect(card) {
@@ -311,10 +328,10 @@
     function collectFrom(node) {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.matches("shreddit-post")) collect(node);
-      else if (node.hasAttribute("feedindex") && !node.closest("shreddit-post")) recordSkipped(node);
+      else if (isNonPostSlot(node)) recordSkipped(node);
       node.querySelectorAll("shreddit-post").forEach(collect);
-      node.querySelectorAll("[feedindex]").forEach(element => {
-        if (!element.matches("shreddit-post") && !element.closest("shreddit-post")) recordSkipped(element);
+      node.querySelectorAll(nonPostSelectors).forEach(element => {
+        if (isNonPostSlot(element)) recordSkipped(element);
       });
     }
 

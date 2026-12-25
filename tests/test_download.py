@@ -54,6 +54,8 @@ def test_media_for_supported_kinds():
 
     empty = _post("t1", kind="multi_media", no_media=True)
     assert dl_mod.media_for(empty) == []
+    for removed_kind in ("gallery", "video", "gif"):
+        assert dl_mod.media_for(_post(f"rem_{removed_kind}", kind=removed_kind, no_media=True)) == []
 
     incomplete_gal = _post("g2", kind="gallery", gallery_size=2, sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}])
     with pytest.raises(ValueError, match="gallery or mixed-media"):
@@ -431,4 +433,21 @@ def test_download_uses_saved_paths_json_defaults(workspace, stub_tools):
     assert res.returncode == 0, res.stdout + res.stderr
     assert len(list(workspace["queue"].iterdir())) == 1
     assert workspace["mapping"].is_file()
+
+
+def test_download_does_not_create_shadow_parent_for_unmounted_paths_json_queue(workspace, stub_tools):
+    import reddit_saved_config as config
+
+    unmounted_queue = workspace["tmp"] / "unmounted-cloud" / "Media Queue"
+    config.save_configured_paths(workspace["state"], workspace["inbox"], unmounted_queue, workspace["mapping"])
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+
+    res = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--all", "--interval", "0", "--state", workspace["state"], capture],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 1
+    assert "Queue is unavailable" in res.stdout
+    assert not unmounted_queue.parent.exists()
 

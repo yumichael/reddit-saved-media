@@ -92,6 +92,8 @@ def backup_state(state, backup, mapping):
             if source.is_file():
                 shutil.copyfile(source, staging / name)
         files = {path.name: sha256(path) for path in sorted(staging.iterdir())}
+        if old_manifest and "organize.toml" in old_manifest["files"] and "organize.toml" not in files:
+            raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
         if old_manifest and old_manifest["files"] == files:
             return False
 

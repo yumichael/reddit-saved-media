@@ -66,9 +66,14 @@ def video_manifests(url):
 
 
 def confirmed_empty(post):
-    return (post.get("no_media", False) and post["kind"] in {"multi_media", "crosspost", "text"}
-            and not post["sources"] and not post["gallery_size"]
-            and not image_source(post["content_url"]) and not video_manifests(post["content_url"]))
+    return (
+        post.get("no_media", False)
+        and post["kind"] in {"multi_media", "crosspost", "text", "gallery", "video", "gif"}
+        and not post["sources"]
+        and not post["gallery_size"]
+        and not image_source(post["content_url"])
+        and not video_manifests(post["content_url"])
+    )
 
 
 def media_for(post):
@@ -349,12 +354,15 @@ def read_backoff(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("html", type=Path, nargs="+")
+    parser.add_argument("html", type=Path, nargs="*")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--cutoff", help="stop before this post ID or permalink")
     selection.add_argument("--all", action="store_true", help="process every post in the supplied files")
     selection.add_argument(
         "--rename-queued", action="store_true", help="update names and metadata for files in the queue"
+    )
+    selection.add_argument(
+        "--plan-json", type=Path, help="read a pre-stitched capture plan JSON file instead of HTML paths"
     )
     parser.add_argument(
         "--metadata-html",
@@ -372,12 +380,21 @@ def main():
     args = parser.parse_args()
     if args.batch_size < 1 or args.interval < 0:
         parser.error("batch size must be positive and interval must be nonnegative")
+    if args.plan_json is None and not args.html:
+        parser.error("supply at least one HTML capture file or --plan-json")
+    if args.plan_json is not None and args.html:
+        parser.error("do not combine HTML capture files with --plan-json")
 
     try:
-        posts = read_media_plan(args.html, args.cutoff)
-        complete_capture = read_media_plan(args.html) if args.cutoff else posts
+        if args.plan_json is not None:
+            payload = json.loads(args.plan_json.read_text(encoding="utf-8"))
+            posts = payload["posts"]
+            complete_capture = payload["complete_capture"]
+        else:
+            posts = read_media_plan(args.html, args.cutoff)
+            complete_capture = read_media_plan(args.html) if args.cutoff else posts
         supplemental = read_media_plan(args.metadata_html) if args.metadata_html else []
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.dry_run:
@@ -395,7 +412,7 @@ def main():
 
     os.umask(0o077)
     try:
-        queue.mkdir(parents=queue != DEFAULT_QUEUE, exist_ok=True)
+        queue.mkdir(parents=args.queue is not None and queue != DEFAULT_QUEUE, exist_ok=True)
     except OSError as error:
         note(f"Queue is unavailable: {error}")
         return 1

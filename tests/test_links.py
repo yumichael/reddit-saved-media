@@ -15,6 +15,8 @@ def test_post_reference_formats():
     assert links_mod.post_reference("t3_ABC123") == ("abc123", None)
     assert links_mod.post_reference("https://redd.it/xyz987") == ("xyz987", None)
     assert links_mod.post_reference("https://www.reddit.com/r/origami/comments/p1/slug/") == ("p1", "origami")
+    assert links_mod.post_reference("https://www.reddit.com/user/creator/comments/p2/slug/") == ("p2", "u_creator")
+    assert links_mod.post_reference("/u/creator/comments/p3/") == ("p3", "u_creator")
     assert links_mod.post_reference("https://old.reddit.com/gallery/g42") == ("g42", None)
     assert links_mod.post_reference("https://example.com/comments/abc123/") == (None, None)
 

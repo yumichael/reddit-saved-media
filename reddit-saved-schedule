@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing
 import fcntl
+import json
 import os
 import shutil
 import sqlite3
@@ -14,10 +15,10 @@ from datetime import datetime
 from pathlib import Path
 
 from reddit_saved_backup import backup_state
-from reddit_saved_config import DEFAULT_INBOX, DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, sync_mapping
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_fs import atomic_write
 import reddit_saved_metadata as metadata
-from reddit_saved_parser import has_unexplained_gaps, post_reference, read_capture, starts_at_top
+from reddit_saved_parser import has_unexplained_gaps, read_capture, stitch_captures
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -48,66 +49,6 @@ def rotate_log(log_path, max_bytes=MAX_LOG_BYTES):
         return True
     except OSError:
         return False
-
-
-def build_capture_chain(ordered_captures, cutoff_id):
-    """Select a continuous newest-first capture chain reaching cutoff_id and any superseded captures."""
-    newest = ordered_captures[0]
-    if not starts_at_top(newest):
-        first_index = newest.posts[0].feed_index
-        raise ValueError(
-            f"{newest.path.name} starts at feed position {first_index}; start from the top of Saved."
-        )
-
-    chain = [newest]
-    slices = []
-    used = {newest.path}
-    current_order_idx = 0
-
-    while True:
-        current = chain[-1]
-        ids = [post.post_id for post in current.posts]
-        start = 0 if len(chain) == 1 else slices[-1][1]
-        if cutoff_id in ids[start:]:
-            cutoff_pos = ids.index(cutoff_id, start)
-            slices.append((current, current.posts[start:cutoff_pos + 1]))
-            break
-
-        # Find the newest remaining older capture that overlaps current from start onward.
-        current_tail_set = set(ids[start:])
-        next_match = None
-        for cand_order_idx in range(current_order_idx + 1, len(ordered_captures)):
-            candidate = ordered_captures[cand_order_idx]
-            if candidate.path in used:
-                continue
-            cand_ids = [post.post_id for post in candidate.posts]
-            overlap_idx = next((i for i, pid in enumerate(cand_ids) if pid in current_tail_set), None)
-            if overlap_idx is not None:
-                overlap_id = cand_ids[overlap_idx]
-                next_match = (cand_order_idx, candidate, overlap_id, overlap_idx)
-                break
-
-        if next_match is None:
-            raise ValueError(
-                f"Cutoff post {cutoff_id} is absent or pending captures do not overlap continuously."
-            )
-
-        cand_order_idx, candidate, overlap_id, cand_overlap_idx = next_match
-        overlap_pos = ids.index(overlap_id, start)
-        slices.append((current, current.posts[start:overlap_pos + 1]))
-        # Temporarily store candidate's starting index so the next iteration slices from overlap.
-        slices.append((None, cand_overlap_idx))
-        chain.append(candidate)
-        used.add(candidate.path)
-        current_order_idx = cand_order_idx
-
-    file_slices = [(cap, posts) for cap, posts in slices if cap is not None]
-    for cap, posts in file_slices:
-        if has_unexplained_gaps(posts, cap.skipped_indices):
-            raise ValueError(f"{cap.path.name} has gaps before the cutoff. Kept the existing cutoff.")
-
-    superseded = [cap for cap in ordered_captures if cap.path not in used]
-    return chain, superseded
 
 
 def _move_unique(source, target_dir):
@@ -158,19 +99,14 @@ def process_inbox(inbox, state, queue, mapping):
             log(f"Processed filename already exists: {snapshot.name}")
             return 1
         top_id = parsed.posts[0].post_id
-        atomic_write(cutoff_file, top_id + "\n", 0o600)
         try:
+            atomic_write(cutoff_file, top_id + "\n", 0o600)
             _move_unique(snapshot, processed)
         except OSError as error:
-            log(str(error))
+            log(f"Could not finish archiving {snapshot.name}: {error}")
             return 1
         log(f"Processed {snapshot.name}. Updated cutoff to {top_id}.")
         return 0
-
-    cutoff_id, _ = post_reference(cutoff)
-    if not cutoff_id:
-        log(f"Invalid cutoff value in cutoff.txt: {cutoff}")
-        return 1
 
     ordered = []
     for path in reversed(captures):
@@ -181,42 +117,64 @@ def process_inbox(inbox, state, queue, mapping):
             return 1
 
     try:
-        chain, superseded = build_capture_chain(ordered, cutoff_id)
+        plan = stitch_captures(ordered, cutoff, validate_gaps=True)
     except ValueError as error:
         log(str(error))
         return 1
 
-    chain_paths = [cap.path for cap in chain]
-    result = subprocess.run([
-        TOOLS / "reddit-saved-download", "--cutoff", cutoff, "--state", state,
-        "--queue", queue, "--mapping", mapping, *chain_paths,
-    ])
+    processed_captures = [*plan.chain, *plan.extra_captures]
+    plan_payload = {
+        "posts": [post.to_plan_dict() for post in plan.selected],
+        "complete_capture": [post.to_plan_dict() for post in plan.complete_capture],
+    }
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state, prefix=".plan-", suffix=".json", delete=False) as tmp:
+        plan_file = Path(tmp.name)
+        json.dump(plan_payload, tmp, ensure_ascii=False)
+    try:
+        result = subprocess.run([
+            TOOLS / "reddit-saved-download", "--plan-json", plan_file, "--state", state,
+            "--queue", queue, "--mapping", mapping,
+        ])
+    finally:
+        plan_file.unlink(missing_ok=True)
     if result.returncode not in (0, NEEDS_REVIEW):
         return result.returncode
     if result.returncode == NEEDS_REVIEW:
-        names = ", ".join(path.name for path in chain_paths)
+        names = ", ".join(cap.path.name for cap in processed_captures)
         log(f"{names}: some posts or source items need review. See the preceding log entries.")
 
-    # Verify destination paths before updating cutoff or moving files.
-    for cap in chain:
+    # Verify destination paths before moving files or advancing cutoff.
+    for cap in processed_captures:
         if (processed / cap.path.name).exists():
             log(f"Processed filename already exists: {cap.path.name}")
             return 1
     superseded_dir = processed / "Superseded"
-    for cap in superseded:
+    for cap in plan.superseded:
         if (superseded_dir / cap.path.name).exists():
             log(f"Superseded filename already exists: {cap.path.name}")
             return 1
 
-    top_id = chain[0].posts[0].post_id
-    atomic_write(cutoff_file, top_id + "\n", 0o600)
-    for cap in chain:
-        _move_unique(cap.path, processed)
-    for cap in superseded:
-        _move_unique(cap.path, superseded_dir)
+    # Move superseded files first and processed captures oldest-first so a partial failure
+    # never moves the newest capture first and strands older files via last_processed.
+    newest_cap = plan.chain[0]
+    older_processed = sorted(
+        (cap for cap in processed_captures if cap.path != newest_cap.path),
+        key=lambda cap: cap.path.name,
+    )
+    top_id = newest_cap.posts[0].post_id
+    try:
+        for cap in plan.superseded:
+            _move_unique(cap.path, superseded_dir)
+        for cap in older_processed:
+            _move_unique(cap.path, processed)
+        atomic_write(cutoff_file, top_id + "\n", 0o600)
+        _move_unique(newest_cap.path, processed)
+    except OSError as error:
+        log(f"Could not finish archiving captures: {error}")
+        return 1
 
-    names = ", ".join(path.name for path in chain_paths)
-    extra = f" Archived {len(superseded)} superseded capture(s)." if superseded else ""
+    names = ", ".join(cap.path.name for cap in processed_captures)
+    extra = f" Archived {len(plan.superseded)} superseded capture(s)." if plan.superseded else ""
     log(f"Processed {names}. Updated cutoff to {top_id}.{extra}")
     return 0
 
@@ -262,32 +220,41 @@ def process(inbox, state, queue, mapping):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inbox", type=Path, default=DEFAULT_INBOX)
+    parser.add_argument("--inbox", type=Path, help="capture inbox folder; defaults to installed or standard inbox")
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
-    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
-    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the inbox parent")
+    parser.add_argument("--queue", type=Path, help="media queue folder; defaults to installed or standard queue")
+    parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed mapping or the inbox parent")
     args = parser.parse_args()
     os.umask(0o077)
     args.state.mkdir(parents=True, exist_ok=True)
+    saved_paths = configured_paths(args.state)
+    inbox = args.inbox if args.inbox is not None else saved_paths["inbox"]
+    queue = args.queue if args.queue is not None else saved_paths["queue"]
+    if args.mapping is not None:
+        mapping = args.mapping
+    elif args.inbox is not None:
+        mapping = args.inbox.parent / DEFAULT_MAPPING.name
+    else:
+        mapping = saved_paths["mapping"]
+
     with (args.state / "schedule.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
         rotate_log(args.state / "run.log")
-        mapping = args.mapping or args.inbox.parent / DEFAULT_MAPPING.name
-        status = process(args.inbox, args.state, args.queue, mapping)
+        status = process(inbox, args.state, queue, mapping)
         if status in (0, PENDING):
             # PENDING is also the normal batch-limit exit; preserve committed progress.
             try:
                 with (args.state / "run.lock").open("a") as run_lock:
                     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     archive = args.state / "archive.sqlite3"
-                    if archive.is_file() and args.queue.is_dir():
+                    if archive.is_file() and queue.is_dir():
                         with closing(sqlite3.connect(archive)) as db:
                             before_changes = db.total_changes
-                            metadata.publish_pending(db, args.state / "staging", args.queue)
-                            metadata.publish_renames(db, args.queue)
+                            metadata.publish_pending(db, args.state / "staging", queue)
+                            metadata.publish_renames(db, queue)
                             if db.total_changes > before_changes:
                                 metadata.create_tables(db)
                                 metadata.export_index(db, args.state)
@@ -296,7 +263,7 @@ def main():
                                         log("Updated organizer subreddit mapping")
                                 except (OSError, ValueError) as error:
                                     log(f"Could not update organizer subreddit mapping: {error}")
-                    if backup_state(args.state, args.inbox.parent / "Backup", mapping):
+                    if backup_state(args.state, inbox.parent / "Backup", mapping):
                         log("Updated personal state backup")
             except BlockingIOError:
                 log("State backup deferred because a downloader or organizer is active.")

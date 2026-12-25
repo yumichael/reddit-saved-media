@@ -14,15 +14,16 @@ from reddit_saved_parser import (
     REDDIT_HOSTS,
     Post,
     SavedPage,
+    merge_captures,
     post_reference,
     read_capture,
     starts_at_top,
+    stitch_captures,
     utc_timestamp,
 )
 
 
 def read_posts(paths, parser):
-    posts = {}
     captures = []
     for path in paths:
         try:
@@ -37,9 +38,7 @@ def read_posts(paths, parser):
             gaps = sum(1 for i in range(indices[0], indices[-1] + 1) if i not in covered)
             coverage = f", feed positions {indices[0]}–{indices[-1]} ({gaps} gap(s))"
         print(f"{path}: {len(capture.posts)} post(s){coverage}", file=sys.stderr)
-        for post in capture.posts:
-            posts.setdefault(post.post_id, post)
-    return posts, captures
+    return merge_captures(captures), captures
 
 
 def main():
@@ -56,7 +55,6 @@ def main():
     first_id = next(iter(posts))
     if args.expect_first and post_reference(args.expect_first)[0] != first_id:
         parser.error(f"first captured post is {first_id}, which doesn't match --expect-first")
-    cutoff_id = None
     if args.cutoff:
         cutoff_id, _ = post_reference(args.cutoff)
         if cutoff_id not in posts:
@@ -64,13 +62,17 @@ def main():
         if not starts_at_top(captures[0]):
             first_index = captures[0].posts[0].feed_index
             parser.error(f"capture starts at feed position {first_index}; start from the top of Saved")
+        try:
+            selected = stitch_captures(captures, args.cutoff, validate_gaps=False).selected
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        selected = list(posts.values())
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if not args.urls and not args.media_plan:
         writer.writerow(("post_id", "subreddit", "title", "permalink"))
-    for post in posts.values():
-        if post.post_id == cutoff_id:
-            break
+    for post in selected:
         if args.urls:
             print(post.permalink)
         elif args.media_plan:

@@ -148,30 +148,44 @@ def describe_file(post, index, sources, path, ffmpeg, downloaded_at):
     }
 
 
-def _truncate_title(title, max_bytes):
-    text = title.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
-    # Avoid leaving broken trailing combining marks, joiners, variation selectors, or skin-tone modifiers.
-    while text:
-        last = text[-1]
-        code = ord(last)
-        if (
-            unicodedata.category(last).startswith("M")
-            or last in {"\u200d", "\ufe0e", "\ufe0f"}
-            or 0x1F3FB <= code <= 0x1F3FF
-        ):
-            text = text[:-1]
-            continue
-        break
-    # Drop an unpaired trailing Regional Indicator (half of a flag emoji).
-    ri_count = 0
-    for ch in reversed(text):
-        if 0x1F1E6 <= ord(ch) <= 0x1F1FF:
-            ri_count += 1
+def _grapheme_clusters(text):
+    """Split NFC text into grapheme clusters (combining marks, variation selectors, skin tones, ZWJ, flags)."""
+    clusters = []
+    i = 0
+    length = len(text)
+    while i < length:
+        start = i
+        code = ord(text[i])
+        if 0x1F1E6 <= code <= 0x1F1FF and i + 1 < length and 0x1F1E6 <= ord(text[i + 1]) <= 0x1F1FF:
+            i += 2
         else:
+            i += 1
+        while i < length:
+            ch = text[i]
+            c = ord(ch)
+            if unicodedata.category(ch).startswith("M") or ch in {"\ufe0e", "\ufe0f"} or 0x1F3FB <= c <= 0x1F3FF:
+                i += 1
+                continue
+            if ch == "\u200d" and i + 1 < length:
+                i += 2
+                continue
             break
-    if ri_count % 2 == 1:
-        text = text[:-1]
-    return text.rstrip(". ")
+        clusters.append(text[start:i])
+    return clusters
+
+
+def _truncate_title(title, max_bytes):
+    if len(title.encode("utf-8")) <= max_bytes:
+        return title.rstrip(". ")
+    kept = []
+    used = 0
+    for cluster in _grapheme_clusters(title):
+        size = len(cluster.encode("utf-8"))
+        if used + size > max_bytes:
+            break
+        kept.append(cluster)
+        used += size
+    return "".join(kept).rstrip(". ")
 
 
 def filename_for(details, suffix):

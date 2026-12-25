@@ -341,3 +341,87 @@ def test_backup_refuses_to_drop_missing_organize_toml(workspace):
     with pytest.raises(OSError, match="organizer mapping is unavailable"):
         backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"])
 
+
+def test_schedule_stitching_skips_dead_end_retains_unsaved_and_merges_older_media(workspace, stub_tools):
+    import reddit_saved_config as config
+
+    (workspace["state"] / "cutoff.txt").write_text("p3\n", encoding="utf-8")
+    # cap1 (oldest): complete media for p2 + cutoff p3, plus p_unsaved that disappeared later.
+    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T11-00-00-000Z.html"
+    # cap2 (middle): short capture containing only [p1] (adds no posts past overlap, must not dead-end chain).
+    cap2 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    # cap3 (newest): [p1@1, p2@2 (incomplete gallery!), p4@4 (below cutoff p3 + gap at 3)].
+    cap3 = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+
+    cap1.write_text(
+        make_capture_html([
+            make_post_html(
+                "p2", feed_index=1, post_type="gallery", gallery_size=1,
+                sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/p2a.png"}],
+            ),
+            make_post_html("p3", feed_index=2),
+            make_post_html("p4", feed_index=3),
+        ]),
+        encoding="utf-8",
+    )
+    cap2.write_text(make_capture_html([make_post_html("p1", feed_index=1)]), encoding="utf-8")
+    cap3.write_text(
+        make_capture_html([
+            make_post_html("p1", feed_index=1),
+            make_post_html("p2", feed_index=2, post_type="gallery", gallery_size=1, sources=[]),
+            make_post_html("p4", feed_index=4),
+        ]),
+        encoding="utf-8",
+    )
+
+    # Also verify scheduler loads inbox/queue/mapping from state/paths.json when omitted on CLI.
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], workspace["mapping"])
+    res = subprocess.run(
+        [SCHEDULE_SCRIPT, "--state", workspace["state"]],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (workspace["state"] / "cutoff.txt").read_text(encoding="utf-8").strip() == "p1"
+    queued = [p.name for p in workspace["queue"].iterdir()]
+    assert any("id-p1" in n for n in queued)
+    # p2 recovered its gallery source from older cap1!
+    assert any("id-p2" in n for n in queued)
+    # p4 (below cutoff p3 in cap3) was NOT downloaded!
+    assert not any("id-p4" in n for n in queued)
+    assert (workspace["inbox"] / "Processed" / cap1.name).is_file()
+    assert (workspace["inbox"] / "Processed" / cap3.name).is_file()
+    assert (workspace["inbox"] / "Processed" / "Superseded" / cap2.name).is_file()
+
+
+def test_schedule_retains_unsaved_post_from_older_unused_capture(workspace, stub_tools):
+    (workspace["state"] / "cutoff.txt").write_text("p3\n", encoding="utf-8")
+    # Older capture has p2 (unsaved before cap_new) + cutoff p3; newer capture has p1 + cutoff p3.
+    cap_old = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    cap_new = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    cap_old.write_text(
+        make_capture_html([make_post_html("p2", feed_index=1), make_post_html("p3", feed_index=2)]),
+        encoding="utf-8",
+    )
+    cap_new.write_text(
+        make_capture_html([make_post_html("p1", feed_index=1), make_post_html("p3", feed_index=2)]),
+        encoding="utf-8",
+    )
+
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    queued = [p.name for p in workspace["queue"].iterdir()]
+    assert any("id-p1" in n for n in queued)
+    assert any("id-p2" in n for n in queued)
+    assert (workspace["inbox"] / "Processed" / cap_old.name).is_file()
+    assert (workspace["inbox"] / "Processed" / cap_new.name).is_file()
+    assert not (workspace["inbox"] / "Processed" / "Superseded").exists()
+
