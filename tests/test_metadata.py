@@ -137,3 +137,36 @@ def test_rename_queued_and_export_index(tmp_path, stub_tools):
     assert records[0]["filename"] == expected_name
     assert records[0]["author"] == "alice"
     db.close()
+
+
+def test_publish_pending_reconciles_identical_file_and_rejects_different_file(tmp_path):
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, PRIMARY KEY (post_id, item))")
+    staging = tmp_path / "staging"
+    queue = tmp_path / "queue"
+    staging.mkdir()
+    queue.mkdir()
+
+    # Identical files left behind by an interrupted EXDEV move reconcile cleanly.
+    same = "same.png"
+    (staging / same).write_bytes(PNG_1X1)
+    (queue / same).write_bytes(PNG_1X1)
+    with db:
+        db.execute("INSERT INTO media VALUES ('p1', 0, ?, 1)", (same,))
+    assert metadata.publish_pending(db, staging, queue) == 1
+    assert not (staging / same).exists()
+    assert (queue / same).read_bytes() == PNG_1X1
+    assert db.execute("SELECT pending FROM media WHERE post_id = 'p1'").fetchone() == (0,)
+
+    # Different existing file in queue still raises PublishError and keeps pending = 1.
+    conflict = "conflict.png"
+    (staging / conflict).write_bytes(PNG_1X1)
+    (queue / conflict).write_bytes(b"different-content")
+    with db:
+        db.execute("INSERT INTO media VALUES ('p2', 0, ?, 1)", (conflict,))
+    import pytest
+    with pytest.raises(metadata.PublishError, match="already exists"):
+        metadata.publish_pending(db, staging, queue)
+    assert (staging / conflict).is_file()
+    assert db.execute("SELECT pending FROM media WHERE post_id = 'p2'").fetchone() == (1,)
+    db.close()

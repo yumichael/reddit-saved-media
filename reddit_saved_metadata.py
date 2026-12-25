@@ -1,5 +1,6 @@
 """Inspect downloaded files and keep their names and metadata in the archive."""
 
+import filecmp
 import json
 import re
 import subprocess
@@ -8,7 +9,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from reddit_saved_fs import move_exclusive
+from reddit_saved_fs import move_exclusive, preserve_creation_time
 
 
 class PublishError(OSError):
@@ -162,7 +163,22 @@ def publish_pending(db, staging, queue):
             try:
                 move_exclusive(pending, destination)
             except FileExistsError as error:
-                raise PublishError(f"Queue filename already exists: {filename}") from error
+                try:
+                    if (
+                        not destination.is_symlink()
+                        and destination.is_file()
+                        and not pending.is_symlink()
+                        and pending.is_file()
+                        and filecmp.cmp(pending, destination, shallow=False)
+                    ):
+                        preserve_creation_time(pending, destination)
+                        pending.unlink()
+                    else:
+                        raise PublishError(f"Queue filename already exists: {filename}") from error
+                except PublishError:
+                    raise
+                except OSError as inner_error:
+                    raise PublishError(f"Could not reconcile {filename} in queue: {inner_error}") from inner_error
             except OSError as error:
                 raise PublishError(f"Could not publish {filename} to queue: {error}") from error
             count += 1

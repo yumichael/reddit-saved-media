@@ -339,3 +339,55 @@ def test_invalid_organize_toml_returns_needs_review_not_fatal(workspace, stub_to
     assert "Could not update organizer subreddit mapping" in res.stdout
     assert len(list(workspace["queue"].iterdir())) == 1
 
+
+def test_video_probes_hls_when_dash_lacks_audio_and_uses_video_fallback(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(
+        make_capture_html([
+            make_post_html("gif1", feed_index=1, post_type="gif", content_href="https://v.redd.it/gif1"),
+            make_post_html("vid1", feed_index=2, post_type="video", content_href="https://v.redd.it/vid1"),
+        ]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            DOWNLOAD_SCRIPT, "--all", "--interval", "0",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+            capture,
+        ],
+        env=stub_tools["env"](STUB_DASH_VIDEO_ONLY="1"),
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    yt_calls = [c["args"] for c in stub_tools["calls"]() if c["tool"] == "yt-dlp"]
+    probe_urls = [args[-1] for args in yt_calls if "-J" in args]
+    # vid1 probes both DASH and HLS because DASH lacked audio; gif1 stops after DASH.
+    assert "https://v.redd.it/vid1/DASHPlaylist.mpd" in probe_urls
+    assert "https://v.redd.it/vid1/HLSPlaylist.m3u8" in probe_urls
+    assert "https://v.redd.it/gif1/DASHPlaylist.mpd" in probe_urls
+    assert "https://v.redd.it/gif1/HLSPlaylist.m3u8" not in probe_urls
+
+    dl_selectors = [args[args.index("-f") + 1] for args in yt_calls if "--load-info-json" in args]
+    assert "bv*+ba/b/bv*" in dl_selectors
+    assert "bv[acodec=none]/bv*" in dl_selectors
+
+
+def test_rename_queued_returns_needs_review_on_invalid_mapping(workspace, stub_tools):
+    capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
+    capture.write_text(make_capture_html([make_post_html("p1", feed_index=1, author="")]), encoding="utf-8")
+    cmd_base = [
+        DOWNLOAD_SCRIPT, "--interval", "0",
+        "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"],
+    ]
+    assert subprocess.run([*cmd_base, "--all", capture], env=stub_tools["env"](), capture_output=True).returncode == 0
+
+    # Corrupt organize.toml and run --rename-queued with updated author metadata.
+    workspace["mapping"].write_text('root = "broken\n', encoding="utf-8")
+    updated = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.html"
+    updated.write_text(make_capture_html([make_post_html("p1", feed_index=1, author="alice")]), encoding="utf-8")
+    res = subprocess.run([*cmd_base, "--rename-queued", updated], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res.returncode == 3
+    assert "Could not update organizer subreddit mapping" in res.stdout
+    assert any("u_alice" in p.name for p in workspace["queue"].iterdir())
+

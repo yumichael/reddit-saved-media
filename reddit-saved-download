@@ -190,7 +190,10 @@ def download_video(sources, work, picture_only, gif_only=False):
             format_info["format_id"] = f"{number}-{format_info['format_id']}"
             formats.append(format_info)
         if formats and urlsplit(source).path.endswith(".mpd"):
-            break
+            has_video = any(fmt.get("vcodec") != "none" for fmt in formats)
+            has_audio = any(fmt.get("acodec") != "none" for fmt in formats)
+            if has_video and (picture_only or gif_only or has_audio):
+                break
     if not formats:
         raise ValueError("video manifest listed no formats")
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8") as metadata_file:
@@ -201,7 +204,7 @@ def download_video(sources, work, picture_only, gif_only=False):
         elif gif_only:
             format_selector = "bv[acodec=none]/bv*"
         else:
-            format_selector = "bv*+ba/b"
+            format_selector = "bv*+ba/b/bv*"
         run_tool(
             [
                 *options,
@@ -422,9 +425,10 @@ def main():
                 try:
                     sync_mapping(mapping, db)
                 except (OSError, ValueError) as error:
+                    mapping_error = True
                     note(f"Could not update organizer subreddit mapping: {error}")
                 note(f"{renamed} queued files renamed; archive identifiers preserved")
-                return 0
+                return NEEDS_REVIEW if mapping_error else 0
             for post, index, urls in ready:
                 key = post["post_id"], index
                 if db.execute("SELECT 1 FROM media WHERE post_id = ? AND item = ?", key).fetchone():

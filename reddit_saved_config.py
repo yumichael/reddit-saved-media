@@ -38,14 +38,39 @@ def mapping_text(root, destinations, subreddits):
     return "\n".join(lines) + "\n"
 
 
+SUBREDDITS_HEADER = re.compile(
+    r"""(?m)^[ \t]*\[[ \t]*(?:subreddits|"subreddits"|'subreddits')[ \t]*\][ \t]*(?:#.*)?$"""
+)
+
+
 def _parse_subreddit_section(section_body, existing):
     top_blocks = []
     detached_blocks = []
     pending_comments = []
     parsed_entries = {}
     seen_entry = False
+    entry_lines = []
 
     for line in section_body.splitlines():
+        if entry_lines:
+            entry_lines.append(line)
+            block = "\n".join(entry_lines)
+            try:
+                parsed = tomllib.loads(block)
+            except tomllib.TOMLDecodeError:
+                continue
+            if len(parsed) != 1:
+                return None
+            name, value = next(iter(parsed.items()))
+            key = name.casefold()
+            if not isinstance(value, str) or key not in existing or key in parsed_entries:
+                return None
+            parsed_entries[key] = (pending_comments, block)
+            pending_comments = []
+            entry_lines = []
+            seen_entry = True
+            continue
+
         if not line.strip():
             if pending_comments:
                 (detached_blocks if seen_entry else top_blocks).append(pending_comments)
@@ -57,7 +82,8 @@ def _parse_subreddit_section(section_body, existing):
         try:
             parsed = tomllib.loads(line)
         except tomllib.TOMLDecodeError:
-            return None
+            entry_lines = [line]
+            continue
         if len(parsed) != 1:
             return None
         name, value = next(iter(parsed.items()))
@@ -68,6 +94,8 @@ def _parse_subreddit_section(section_body, existing):
         pending_comments = []
         seen_entry = True
 
+    if entry_lines:
+        return None
     if pending_comments:
         (detached_blocks if seen_entry else top_blocks).append(pending_comments)
     if set(parsed_entries) != set(existing):
@@ -91,9 +119,15 @@ def _render_subreddit_section(top_blocks, entry_map, detached_blocks):
     return "\n\n".join(parts)
 
 
-def _sync_subreddits(original, existing, missing):
-    header = re.search(r"(?m)^[ \t]*\[subreddits\][ \t]*(?:#.*)?$", original)
+def _sync_subreddits(original, existing, missing, has_subreddits_key):
+    header = SUBREDDITS_HEADER.search(original)
     if not header:
+        if has_subreddits_key:
+            if not missing:
+                return original
+            raise ValueError(
+                "Unsupported subreddits table syntax in organize.toml; use a standard [subreddits] section."
+            )
         if not missing:
             return original
         additions = [_format_subreddit_entry(name, "") for _, name in sorted(missing.items())]
@@ -110,18 +144,18 @@ def _sync_subreddits(original, existing, missing):
     )
 
     parsed = _parse_subreddit_section(section_body, existing)
-    if parsed is not None:
-        top_blocks, parsed_entries, detached_blocks = parsed
-        if not missing and list(parsed_entries) == sorted(parsed_entries):
+    if parsed is None:
+        if not missing:
             return original
-        for key, name in missing.items():
-            parsed_entries[key] = ([], _format_subreddit_entry(name, ""))
-        rendered = _render_subreddit_section(top_blocks, parsed_entries, detached_blocks)
-    else:
-        combined = {key: ([], _format_subreddit_entry(name, value)) for key, (name, value) in existing.items()}
-        for key, name in missing.items():
-            combined[key] = ([], _format_subreddit_entry(name, ""))
-        rendered = _render_subreddit_section([], combined, [])
+        raise ValueError(
+            "Unsupported entries inside [subreddits] in organize.toml; update manually to preserve annotations."
+        )
+    top_blocks, parsed_entries, detached_blocks = parsed
+    if not missing and list(parsed_entries) == sorted(parsed_entries):
+        return original
+    for key, name in missing.items():
+        parsed_entries[key] = ([], _format_subreddit_entry(name, ""))
+    rendered = _render_subreddit_section(top_blocks, parsed_entries, detached_blocks)
 
     prefix = original[:header.end()]
     if after:
@@ -162,7 +196,7 @@ def sync_mapping(path, db):
                 raise ValueError(f"Invalid or duplicate organizer mapping for {name}.")
             existing[key] = (name, value)
         missing = {key: name for key, name in names.items() if key not in existing}
-        content = _sync_subreddits(original, existing, missing)
+        content = _sync_subreddits(original, existing, missing, "subreddits" in config)
         tomllib.loads(content)
     if original == content:
         return False

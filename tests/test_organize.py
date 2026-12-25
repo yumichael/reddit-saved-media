@@ -182,17 +182,49 @@ def test_sync_mapping_resorts_out_of_order_entries_without_new_downloads(workspa
     )
 
 
-def test_sync_mapping_handles_multiline_value_fallback(workspace):
+def test_sync_mapping_preserves_comments_with_multiline_values(workspace):
     workspace["mapping"].write_text(
-        'root = "~/gdrive/Media"\n\n[subreddits]\nzebra = """\nAnimals/Zebra"""\n',
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Top note\n\n'
+        '# Keep with zebra\n'
+        'zebra = """\nAnimals/Zebra"""\n\n'
+        '# Trailing note\n',
         encoding="utf-8",
     )
     _seed_archive_item(workspace, "p1", "apple", "f1.png")
 
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
         assert config.sync_mapping(workspace["mapping"], db) is True
+        assert config.sync_mapping(workspace["mapping"], db) is False
 
     assert workspace["mapping"].read_text(encoding="utf-8") == (
-        'root = "~/gdrive/Media"\n\n[subreddits]\napple = ""\nzebra = "Animals/Zebra"\n'
+        'root = "~/gdrive/Media"\n\n'
+        '[subreddits]\n'
+        '# Top note\n\n'
+        'apple = ""\n'
+        '# Keep with zebra\n'
+        'zebra = """\nAnimals/Zebra"""\n\n'
+        '# Trailing note\n'
     )
+
+
+def test_sync_mapping_handles_quoted_or_spaced_headers_and_rejects_inline_table(workspace):
+    import pytest
+
+    for header in ("[ subreddits ]", '["subreddits"]', "['subreddits']"):
+        workspace["mapping"].write_text(f'root = "~/gdrive/Media"\n\n{header}\nzebra = "Z"\n', encoding="utf-8")
+        db_path = workspace["state"] / "archive.sqlite3"
+        db_path.unlink(missing_ok=True)
+        _seed_archive_item(workspace, "p1", "apple", "f1.png")
+        with sqlite3.connect(db_path) as db:
+            assert config.sync_mapping(workspace["mapping"], db) is True
+        assert workspace["mapping"].read_text(encoding="utf-8") == (
+            f'root = "~/gdrive/Media"\n\n{header}\napple = ""\nzebra = "Z"\n'
+        )
+
+    workspace["mapping"].write_text('root = "~/gdrive/Media"\nsubreddits = { zebra = "Z" }\n', encoding="utf-8")
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        with pytest.raises(ValueError, match="Unsupported subreddits table syntax"):
+            config.sync_mapping(workspace["mapping"], db)
 
