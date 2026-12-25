@@ -1,6 +1,8 @@
 """Tests for reddit-saved-download planning, archiving, retries, and backoff."""
 
+import fcntl
 import hashlib
+import json
 import sqlite3
 import subprocess
 import time
@@ -562,3 +564,162 @@ def test_download_does_not_create_shadow_parent_for_unmounted_paths_json_queue(w
         assert res.returncode == 1
         assert "Queue is unavailable" in res.stdout
         assert not unmounted_queue.parent.exists()
+
+
+def test_dry_run_is_archive_aware_read_only_and_lock_free(workspace, stub_tools):
+    # 1. Nonexistent --state directory works without creating files or directories.
+    fresh_state = workspace["tmp"] / "fresh-state"
+    cap_fresh = workspace["inbox"] / "reddit-saved-2026-12-24T11-00-00-000Z.json"
+    cap_fresh.write_text(
+        make_capture_json([
+            make_post_data("new1", feed_index=0),
+            make_post_data("unres1", feed_index=1, kind="gallery", gallery_size=2, sources=[]),
+        ]),
+        encoding="utf-8",
+    )
+    res_fresh = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--dry-run", "--state", fresh_state, cap_fresh],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_fresh.returncode == 1
+    assert not fresh_state.exists()
+    assert (
+        "Dry run (no archive yet): 1 new item(s) to download, 0 already archived, "
+        "0 exhausted failure(s), 0 post(s) resolved from archive cache, 1 unresolved post(s)"
+    ) in res_fresh.stdout
+
+    # 2. Seed archive with archived media, retryable/exhausted failures, and resolved_sources cache entries.
+    db_path = workspace["state"] / "archive.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "CREATE TABLE media (post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, "
+            "PRIMARY KEY (post_id, item))"
+        )
+        db.execute(
+            "CREATE TABLE failures (post_id TEXT, item INTEGER, attempts INTEGER NOT NULL, PRIMARY KEY (post_id, item))"
+        )
+        db.execute("CREATE TABLE resolved_sources (post_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
+        db.execute("INSERT INTO media VALUES ('arch1', 0, 'arch1.png', 0)")
+        db.execute("INSERT INTO media VALUES ('cached1', 1, 'cached1_1.png', 0)")
+        db.execute("INSERT INTO failures VALUES ('retry1', 0, 1)")
+        db.execute("INSERT INTO failures VALUES ('exh1', 0, 3)")
+        db.execute(
+            "INSERT INTO resolved_sources VALUES ('cached1', ?)",
+            (json.dumps(make_post_data(
+                "cached1",
+                kind="gallery",
+                gallery_size=2,
+                sources=[
+                    {"kind": "image", "index": 1, "url": "https://i.redd.it/c1a.png"},
+                    {"kind": "image", "index": 2, "url": "https://i.redd.it/c1b.png"},
+                ],
+            )),),
+        )
+        db.execute(
+            "INSERT INTO resolved_sources VALUES ('origcached', ?)",
+            (json.dumps(make_post_data("origcached", kind="image", content_url="https://i.redd.it/orig.png")),),
+        )
+        # Malformed cache entries (bad JSON or structurally invalid sources) are ignored without crashing dry-run.
+        db.execute("INSERT INTO resolved_sources VALUES ('corruptcache', '{not-json')")
+        db.execute(
+            "INSERT INTO resolved_sources VALUES ('unres1', ?)",
+            (json.dumps({
+                "post_id": "unres1",
+                "kind": "gallery",
+                "content_url": "",
+                "gallery_size": 2,
+                "sources": [{}],
+            }),),
+        )
+        db.execute(
+            "INSERT INTO resolved_sources VALUES ('hugegal', ?)",
+            (json.dumps({
+                "post_id": "hugegal",
+                "kind": "gallery",
+                "content_url": "",
+                "gallery_size": 10**9,
+                "sources": [],
+            }),),
+        )
+
+    _, loaded_known, _, _ = dl_mod._read_dry_run_archive(workspace["state"])
+    assert "hugegal" not in loaded_known
+    assert "unres1" not in loaded_known
+
+    # Corrupt paths.json and held run.lock must not block read-only --dry-run.
+    (workspace["state"] / "paths.json").write_text("{corrupt", encoding="utf-8")
+    cap_mixed = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    cap_mixed.write_text(
+        make_capture_json([
+            make_post_data("arch1", feed_index=0),
+            make_post_data("retry1", feed_index=1),
+            make_post_data("exh1", feed_index=2),
+            make_post_data("cached1", feed_index=3, kind="gallery", gallery_size=2, sources=[]),
+            make_post_data("xpcached", feed_index=4, kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/origcached/orig/"),
+            make_post_data("new1", feed_index=5),
+            make_post_data("unres1", feed_index=6, kind="gallery", gallery_size=2, sources=[]),
+        ]),
+        encoding="utf-8",
+    )
+
+    with (workspace["state"] / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res_mixed = subprocess.run(
+            [DOWNLOAD_SCRIPT, "--dry-run", "--state", workspace["state"], cap_mixed],
+            env=stub_tools["env"](), capture_output=True, text=True,
+        )
+        assert res_mixed.returncode == 1
+        assert (
+            "Dry run (against archive): 4 new item(s) to download (1 retry), 2 already archived, "
+            "1 exhausted failure(s), 2 post(s) resolved from archive cache, 1 unresolved post(s)"
+        ) in res_mixed.stdout
+
+        # When all incomplete capture cards are recovered from resolved_sources, dry-run exits 0.
+        cap_clean = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
+        cap_clean.write_text(
+            make_capture_json([
+                make_post_data("cached1", feed_index=0, kind="gallery", gallery_size=2, sources=[]),
+                make_post_data("arch1", feed_index=1),
+            ]),
+            encoding="utf-8",
+        )
+        res_clean = subprocess.run(
+            [DOWNLOAD_SCRIPT, "--dry-run", "--state", workspace["state"], cap_clean],
+            env=stub_tools["env"](), capture_output=True, text=True,
+        )
+        assert res_clean.returncode == 0
+        assert (
+            "Dry run (against archive): 1 new item(s) to download, 2 already archived, "
+            "0 exhausted failure(s), 1 post(s) resolved from archive cache, 0 unresolved post(s)"
+        ) in res_clean.stdout
+
+    assert stub_tools["calls"]() == []
+
+    # 3. Corrupt archive fails cleanly, and --dry-run cannot be combined with --rename-queued.
+    db_path.write_text("not a sqlite db", encoding="utf-8")
+    res_bad_db = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--dry-run", "--state", workspace["state"], cap_clean],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_bad_db.returncode == 1
+    assert "Could not read archive for dry-run" in res_bad_db.stdout
+
+    res_bad_flags = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--dry-run", "--rename-queued", "--state", workspace["state"], cap_clean],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_bad_flags.returncode == 2
+
+    # 4. Unreadable state directory reports an archive read error instead of "no archive yet".
+    locked_state = workspace["tmp"] / "locked-state"
+    locked_state.mkdir()
+    locked_state.chmod(0o000)
+    try:
+        res_perm = subprocess.run(
+            [DOWNLOAD_SCRIPT, "--dry-run", "--state", locked_state, cap_clean],
+            env=stub_tools["env"](), capture_output=True, text=True,
+        )
+        assert res_perm.returncode == 1
+        assert "Could not read archive for dry-run" in res_perm.stdout
+    finally:
+        locked_state.chmod(0o700)
