@@ -20,7 +20,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import reddit_saved_metadata as metadata
-from reddit_saved_capture import CaptureError, create_coverage_tables, load_captures, read_picture_only_ids
+from reddit_saved_capture import (
+    CaptureError,
+    MAX_GALLERY_SIZE,
+    create_coverage_tables,
+    load_captures,
+    read_picture_only_ids,
+)
 from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_QUEUE, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_fs import atomic_write
 from reddit_saved_metadata import PublishError, publish_pending
@@ -409,7 +415,7 @@ def _valid_cached_source(parsed):
         and isinstance(parsed.get("kind"), str)
         and isinstance(parsed.get("content_url"), str)
         and type(parsed.get("gallery_size")) is int
-        and parsed["gallery_size"] >= 0
+        and 0 <= parsed["gallery_size"] <= MAX_GALLERY_SIZE
         and isinstance(parsed.get("sources"), list)
     ):
         return False
@@ -425,6 +431,18 @@ def _valid_cached_source(parsed):
         and item["index"] >= 0
         for item in parsed["sources"]
     )
+
+
+def _load_known_sources(db):
+    known_sources = {}
+    for post_id, raw_details in db.execute("SELECT post_id, details FROM resolved_sources"):
+        try:
+            parsed = json.loads(raw_details)
+        except ValueError:
+            continue
+        if _valid_cached_source(parsed):
+            known_sources[post_id] = parsed
+    return known_sources
 
 
 def _read_dry_run_archive(state):
@@ -444,13 +462,7 @@ def _read_dry_run_archive(state):
         try:
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if "resolved_sources" in tables:
-                for post_id, raw_details in db.execute("SELECT post_id, details FROM resolved_sources"):
-                    try:
-                        parsed = json.loads(raw_details)
-                    except ValueError:
-                        continue
-                    if _valid_cached_source(parsed):
-                        known_sources[post_id] = parsed
+                known_sources = _load_known_sources(db)
             if "media" in tables:
                 archived_keys = {(post_id, item) for post_id, item in db.execute("SELECT post_id, item FROM media")}
             if "failures" in tables:
@@ -636,8 +648,8 @@ def main():
                         continue
                     try:
                         cached_post = json.loads(row[0])
-                        if not isinstance(cached_post, dict):
-                            raise ValueError("cached resolved_sources entry is not an object")
+                        if not _valid_cached_source(cached_post):
+                            raise ValueError("cached resolved_sources entry is invalid")
                         items = media_for(cached_post)
                     except (ValueError, TypeError, KeyError) as error:
                         note(f"https://www.reddit.com/comments/{post_id}/ cannot retry cached source: {error}")
@@ -662,7 +674,7 @@ def main():
             else:
                 metadata.remember_posts(db, supplemental)
                 metadata.remember_posts(db, posts)
-                known_sources = {post_id: json.loads(details) for post_id, details in db.execute("SELECT post_id, details FROM resolved_sources")}
+                known_sources = _load_known_sources(db)
                 ready, unresolved, resolved = plan_items(posts, known_sources)
                 with db:
                     db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())

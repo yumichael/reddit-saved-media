@@ -631,6 +631,20 @@ def test_dry_run_is_archive_aware_read_only_and_lock_free(workspace, stub_tools)
                 "sources": [{}],
             }),),
         )
+        db.execute(
+            "INSERT INTO resolved_sources VALUES ('hugegal', ?)",
+            (json.dumps({
+                "post_id": "hugegal",
+                "kind": "gallery",
+                "content_url": "",
+                "gallery_size": 10**9,
+                "sources": [],
+            }),),
+        )
+
+    _, loaded_known, _, _ = dl_mod._read_dry_run_archive(workspace["state"])
+    assert "hugegal" not in loaded_known
+    assert "unres1" not in loaded_known
 
     # Corrupt paths.json and held run.lock must not block read-only --dry-run.
     (workspace["state"] / "paths.json").write_text("{corrupt", encoding="utf-8")
