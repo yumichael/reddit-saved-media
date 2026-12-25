@@ -4,6 +4,7 @@ import base64
 from html import escape
 import importlib.machinery
 import importlib.util
+import json
 from pathlib import Path
 
 
@@ -26,12 +27,81 @@ def load_script(name, module_name=None):
     return module
 
 
+def make_post_data(
+    post_id,
+    *,
+    subreddit="origami",
+    title="Sample post",
+    feed_index=0,
+    kind="image",
+    content_url="",
+    author="alice",
+    posted_at="2026-11-17T12:00:00+00:00",
+    gallery_size=0,
+    sources=(),
+    no_media=False,
+    resolved_kind="",
+):
+    """Build a single Capture Contract v1 post dict."""
+    if not content_url and kind == "image":
+        content_url = f"https://i.redd.it/{post_id}.png"
+    elif not content_url and kind == "video":
+        content_url = f"https://v.redd.it/{post_id}"
+    return {
+        "post_id": post_id,
+        "subreddit": subreddit,
+        "title": title,
+        "feed_index": feed_index,
+        "kind": kind,
+        "content_url": content_url,
+        "gallery_size": gallery_size,
+        "author": author,
+        "posted_at": posted_at,
+        "sources": [
+            {"kind": item["kind"], "index": item.get("index", 0), "url": item["url"]}
+            for item in sources
+        ],
+        "no_media": no_media,
+        "resolved_kind": resolved_kind,
+    }
+
+
+def make_capture_json(
+    posts,
+    *,
+    captured_at="2026-12-24T12:00:00.000Z",
+    skipped_indices=(),
+    unidentified_count=0,
+    starts_at_top=None,
+    schema_version=1,
+    source="reddit-saved",
+):
+    """Serialize a list of Capture Contract v1 post dicts to JSON text."""
+    skipped = sorted(skipped_indices)
+    if starts_at_top is None:
+        if posts and posts[0]["feed_index"] is not None:
+            skipped_set = set(skipped)
+            starts_at_top = all(slot in skipped_set for slot in range(posts[0]["feed_index"]))
+        else:
+            starts_at_top = False
+    payload = {
+        "schema_version": schema_version,
+        "captured_at": captured_at,
+        "source": source,
+        "starts_at_top": starts_at_top,
+        "skipped_indices": skipped,
+        "unidentified_count": unidentified_count,
+        "posts": posts,
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
 def make_post_html(
     post_id,
     *,
     subreddit="origami",
     title="Sample post",
-    feed_index=1,
+    feed_index=0,
     post_type="image",
     content_href="",
     author="alice",
@@ -43,7 +113,7 @@ def make_post_html(
     permalink=None,
     extra_attrs=None,
 ):
-    """Build a single <shreddit-post> card matching reddit-saved-capture.js output."""
+    """Build a legacy <shreddit-post> HTML card for testing convert-legacy-captures."""
     if not content_href and post_type == "image":
         content_href = f"https://i.redd.it/{post_id}.png"
     elif not content_href and post_type == "video":
@@ -83,7 +153,7 @@ def make_post_html(
 
 
 def make_capture_html(cards, *, captured_at="2026-12-24T12:00:00.000Z"):
-    """Wrap <shreddit-post> card strings in a captured HTML document."""
+    """Wrap legacy <shreddit-post> card strings in an HTML document for converter tests."""
     attr = f' data-captured-at="{escape(captured_at, quote=True)}"' if captured_at else ""
     body = "\n".join(cards)
     return (

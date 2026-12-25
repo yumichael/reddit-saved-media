@@ -1,339 +1,657 @@
-// Run once from Chrome DevTools Sources > Snippets on your Reddit Saved tab.
+// ==UserScript==
+// @name         Reddit Saved Media Capture
+// @namespace    local.reddit-saved-media
+// @version      1.0.0
+// @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
+// @match        https://www.reddit.com/user/*/saved*
+// @match        https://www.reddit.com/u/*/saved*
+// @match        https://reddit.com/user/*/saved*
+// @match        https://reddit.com/u/*/saved*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+// Works as a Tampermonkey/Userscripts userscript or a Chrome DevTools Sources > Snippets script.
 (() => {
   "use strict";
 
   const isReddit = ["www.reddit.com", "reddit.com"].includes(location.hostname);
   const isSaved = /^\/(?:user|u)\/[^/]+\/saved\/?$/.test(location.pathname);
-  const feed = document.querySelector("shreddit-feed");
-  if (!isReddit || !isSaved || !feed) {
-    window.alert("Open your Reddit Saved page and let the post list load first.");
+  if (!isReddit || !isSaved) {
+    window.alert("Open your Reddit Saved page first.");
     return;
   }
 
   const controlId = "local-saved-post-capture";
   if (document.getElementById(controlId)) return;
 
-  const cards = new Map();
-  const postAttributes = [
+  const NON_POST_SELECTOR = [
+    "shreddit-ad-post",
+    "shreddit-dynamic-ad-link",
+    "shreddit-feed-ad",
+    "shreddit-profile-comment",
+    "shreddit-comment",
+  ].join(", ");
+
+  const POST_ATTRIBUTES = [
     "permalink", "post-title", "subreddit-prefixed-name", "post-type", "content-href", "feedindex",
     "author", "created-timestamp",
   ];
-  const control = document.createElement("div");
-  control.id = controlId;
-  control.style.cssText = [
-    "position:fixed", "right:16px", "bottom:16px", "z-index:2147483647",
-    "background:#172122", "color:white", "display:flex", "align-items:center",
-    "gap:12px", "padding:12px 16px", "border-radius:8px", "font:14px system-ui",
-  ].join(";");
-  const status = document.createElement("span");
-  status.setAttribute("role", "status");
-  const save = document.createElement("button");
-  save.textContent = "Save captured Reddit posts";
-  save.style.cssText = "color:#172122;background:white;padding:6px 10px;border-radius:4px";
-  control.append(status, save);
-  document.body.append(control);
 
-  function directUrl(value, host) {
-    try {
-      const url = new URL(value);
-      return url.protocol === "https:" && url.hostname === host && !url.username && !url.password
-        ? url.href : undefined;
-    } catch {
+  const NORMAL_STYLE = [
+    "position:fixed", "right:16px", "bottom:16px", "z-index:2147483647",
+    "background:#172122", "color:#ffffff", "border:2px solid #2d3f42",
+    "display:flex", "align-items:center", "gap:12px", "padding:12px 16px",
+    "border-radius:8px", "font:14px/1.35 system-ui", "max-width:min(680px, calc(100vw - 32px))",
+    "box-shadow:0 6px 20px rgba(0,0,0,0.35)",
+  ].join(";");
+
+  const ALERT_STYLE = [
+    "position:fixed", "right:16px", "bottom:16px", "z-index:2147483647",
+    "background:#b91c1c", "color:#ffffff", "border:3px solid #fecaca",
+    "display:flex", "align-items:center", "gap:12px", "padding:14px 18px",
+    "border-radius:8px", "font:600 14px/1.35 system-ui", "max-width:min(720px, calc(100vw - 32px))",
+    "box-shadow:0 8px 28px rgba(185,28,28,0.65)",
+  ].join(";");
+
+  function mount(feed) {
+    if (document.getElementById(controlId) || !document.body) return;
+
+    const cards = new Map();
+    const skippedIndices = new Set();
+    const unidentifiedCards = new Set();
+
+    const control = document.createElement("div");
+    control.id = controlId;
+    control.style.cssText = NORMAL_STYLE;
+    const status = document.createElement("span");
+    status.setAttribute("role", "status");
+    const save = document.createElement("button");
+    save.textContent = "Save captured Reddit posts";
+    save.style.cssText = [
+      "color:#172122", "background:#ffffff", "border:none",
+      "padding:6px 10px", "border-radius:4px", "font-weight:600", "cursor:pointer", "flex-shrink:0",
+    ].join(";");
+    control.append(status, save);
+    document.body.append(control);
+
+    function directUrl(value, host) {
+      try {
+        const url = new URL(value);
+        return url.protocol === "https:" && url.hostname === host && !url.username && !url.password
+          ? url.href : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    function usableVideoUrl(value) {
+      try {
+        const url = new URL(value);
+        if (url.protocol !== "https:" || url.hostname !== "v.redd.it" || url.username || url.password || url.hash) {
+          return undefined;
+        }
+        if (/^\/[A-Za-z0-9]+\/?$/.test(url.pathname) && !url.search) return url.href;
+        if (url.pathname.endsWith(".mpd") || url.pathname.endsWith(".m3u8")) return url.href;
+      } catch { /* no usable video URL */ }
       return undefined;
     }
-  }
 
-  function imageOriginal(value) {
-    try {
-      const url = new URL(value);
-      if (url.protocol !== "https:" || url.username || url.password) return;
-      if (["i.redd.it", "i.imgur.com"].includes(url.hostname) && !url.search &&
-          /\.(?:jpe?g|png|gif|webp|avif)$/i.test(url.pathname)) return url.href;
-      // Reddit preview URLs include the underlying media ID. Only queue the
-      // original CDN URL, which the downloader must actually retrieve.
-      if (url.hostname === "preview.redd.it") {
-        const match = /(?:^\/|(?:-v[0-9]+-))([a-z0-9]+\.(?:jpe?g|png|gif|webp|avif))$/i.exec(url.pathname);
-        if (match) return `https://i.redd.it/${match[1]}`;
-      }
-    } catch { /* no usable original URL */ }
-  }
-
-  function imageFrom(element) {
-    const values = [element.closest("a[href]")?.getAttribute("href"), element.getAttribute("src"),
-      element.getAttribute("data-lazy-src"), element.getAttribute("srcset")?.split(/\s+/)[0],
-      element.getAttribute("data-lazy-srcset")?.split(/\s+/)[0]];
-    // Explicit original links take precedence over IDs inferred from previews.
-    const originals = values.filter(Boolean).filter(value => {
-      try { return new URL(value).hostname !== "preview.redd.it"; } catch { return false; }
-    });
-    return [...originals, ...values.filter(Boolean)].map(value => imageOriginal(value)).find(Boolean);
-  }
-
-  function manifests(element) {
-    const nodes = [element, ...element.querySelectorAll("shreddit-player[src], video[src], source[src]")];
-    const sources = new Map();
-    for (const node of nodes) {
-      const url = directUrl(node.getAttribute("src"), "v.redd.it");
-      if (!url) continue;
-      const type = {m3u8: "hls", mpd: "dash"}[new URL(url).pathname.split(".").pop()];
-      if (type) sources.set(type, {type, url});
-    }
-    return [...sources.values()];
-  }
-
-  function galleryMedia(card, entry) {
-    const carousel = card.querySelector("gallery-carousel");
-    if (!carousel) return false;
-    const slides = [...carousel.querySelectorAll('li[slot^="page-"]')];
-    const positions = slides.map(slide => Number(slide.getAttribute("slot").slice(5)));
-    const declaredCount = Number(carousel.querySelector("faceplate-pagination-indicator[pages]")?.getAttribute("pages") ||
-      card.querySelector("faceplate-pagination-indicator[pages]")?.getAttribute("pages"));
-    // Reddit's hydrated carousel can expose the complete ordered slot list
-    // even when its pagination indicator lives in a shadow root.
-    const count = declaredCount || (positions.every((position, index) => position === index + 1) ? positions.length : 0);
-    if (!Number.isSafeInteger(count) || count <= 0) return true;
-    entry.gallerySize = Math.max(entry.gallerySize, count);
-    for (const slide of slides) {
-      const match = /^page-([1-9]\d*)$/.exec(slide.getAttribute("slot"));
-      if (!match) continue;
-      const index = Number(match[1]);
-      entry.gallerySize = Math.max(entry.gallerySize, index);
-      const image = [...slide.querySelectorAll("img")].find(img => imageFrom(img));
-      if (image) entry.sources.set(`image-${index}`, {type: "image", index, url: imageFrom(image)});
-      else for (const item of manifests(slide)) entry.sources.set(`${item.type}-${index}`, {...item, index});
-    }
-    return true;
-  }
-
-  function richMedia(card, entry) {
-    const body = card.querySelector('shreddit-post-text-body, [slot="text-body"]');
-    if (!body) return;
-    const items = [];
-    const seen = new Set();
-    for (const element of body.querySelectorAll("img, shreddit-player, video")) {
-      if (element.closest("shreddit-player") && element.tagName !== "SHREDDIT-PLAYER") continue;
-      const item = element.tagName === "IMG" ? [{type: "image", url: imageFrom(element)}] : manifests(element);
-      if (!item.length || !item[0].url) return; // Keep incomplete posts unresolved.
-      if (!seen.has(item[0].url)) items.push(item);
-      seen.add(item[0].url);
-    }
-    if (!items.length) return;
-    entry.gallerySize = items.length;
-    for (const [position, sources] of items.entries()) {
-      for (const item of sources) entry.sources.set(`${item.type}-${position + 1}`, {...item, index: position + 1});
-    }
-  }
-
-  function captureMedia(card, entry) {
-    const kind = entry.attributes["post-type"];
-    if (kind === "gallery" || kind === "crosspost") {
-      if (galleryMedia(card, entry)) return;
-    }
-    if (["multi_media", "text"].includes(kind)) {
-      richMedia(card, entry);
-      return;
-    }
-    if (["video", "gif", "crosspost"].includes(kind)) {
-      for (const item of manifests(card)) entry.sources.set(item.type, item);
-    }
-    if (kind === "crosspost" && !entry.sources.size) {
-      const media = card.querySelector('img.media-lightbox-img, img[slot="image"]');
-      const url = media && imageFrom(media);
-      if (url) entry.sources.set("image", {type: "image", url});
-    }
-  }
-
-  function confirmedTextOnly(card, source) {
-    if (!["text", "multi_media"].includes(source.attributes["post-type"]) || source.gallerySize || source.sources.size) return false;
-    const body = card.querySelector('shreddit-post-text-body, [slot="text-body"]');
-    if (!body?.textContent.trim()) return false;
-    if (body.querySelector("img, picture, figure, video, audio, source, iframe, embed, object, shreddit-player, gallery-carousel, faceplate-partial, [data-media-id], [data-lazy-src]")) return false;
-    if (card.querySelector('gallery-carousel, shreddit-player, shreddit-media-ui, video, audio, iframe, embed, object, img.media-lightbox-img, img[slot="image"], [slot="post-media"]')) return false;
-    return ![...body.querySelectorAll("a[href]")].some(link => {
+    function imageOriginal(value) {
       try {
-        const url = new URL(link.getAttribute("href"), location.origin);
-        return ["i.redd.it", "v.redd.it", "i.imgur.com", "preview.redd.it"].includes(url.hostname) || /\.(?:jpe?g|png|gif|webp|avif|mp4|webm|mov|m3u8|mpd)$/i.test(url.pathname);
-      } catch { return true; }
-    });
-  }
-
-  function complete(entry) {
-    if (entry.attributes["data-no-media"] === "true" && !entry.gallerySize && !entry.sources.size) return true;
-    if (entry.gallerySize) {
-      const positions = new Set([...entry.sources.values()].map(item => item.index));
-      return Array.from({length: entry.gallerySize}, (_, index) => index + 1).every(index => positions.has(index));
-    }
-    return entry.sources.size > 0 || Boolean(imageOriginal(entry.attributes["content-href"]) ||
-      directUrl(entry.attributes["content-href"], "v.redd.it"));
-  }
-
-  function postId(value) {
-    return /\/(?:comments|gallery)\/([a-z0-9]+)(?:\/|$)/i.exec(value || "")?.[1];
-  }
-
-  function inertHTML(html) {
-    const template = document.createElement("template");
-    template.innerHTML = html;
-    return template.content;
-  }
-
-  async function enrich(entries) {
-    const needed = entries.filter(entry => ["crosspost", "multi_media"].includes(entry.attributes["post-type"]) && !complete(entry));
-    let blocked = false;
-    for (const [index, entry] of needed.entries()) {
-      status.textContent = `Recovering post ${index + 1} of ${needed.length}…`;
-      const a = entry.attributes;
-      const reference = a["post-type"] === "crosspost" ? a["content-href"] : a.permalink;
-      const id = postId(reference);
-      if (!id) continue;
-      try {
-        const response = await fetch(`/comments/${id}/`, {credentials: "same-origin", signal: AbortSignal.timeout(25000)});
-        if ([403, 429].includes(response.status)) {
-          blocked = true;
-          break;
+        const url = new URL(value);
+        if (url.protocol !== "https:" || url.username || url.password || url.hash) return;
+        if (["i.redd.it", "i.imgur.com"].includes(url.hostname) && !url.search &&
+            /\.(?:jpe?g|png|gif|webp|avif)$/i.test(url.pathname)) return url.href;
+        // Reddit preview URLs include the underlying media ID. Only queue the
+        // original CDN URL, which the downloader must actually retrieve.
+        if (url.hostname === "preview.redd.it") {
+          const match = /(?:^\/|(?:-v[0-9]+-))([a-z0-9]+\.(?:jpe?g|png|gif|webp|avif))$/i.exec(url.pathname);
+          if (match) return `https://i.redd.it/${match[1]}`;
         }
-        if (!response.ok) continue;
-        const page = await response.text();
-        const card = [...inertHTML(page).querySelectorAll("shreddit-post")].find(
-          candidate => candidate.getAttribute("post-id") === `t3_${id}` || postId(candidate.getAttribute("permalink")) === id);
-        if (!card) {
-          if (/blocked by network security|access denied|you['’]ve been blocked/i.test(page)) {
+      } catch { /* no usable original URL */ }
+    }
+
+    function imageFrom(element) {
+      const values = [element.closest("a[href]")?.getAttribute("href"), element.getAttribute("src"),
+        element.getAttribute("data-lazy-src"), element.getAttribute("srcset")?.split(/\s+/)[0],
+        element.getAttribute("data-lazy-srcset")?.split(/\s+/)[0]];
+      // Explicit original links take precedence over IDs inferred from previews.
+      const originals = values.filter(Boolean).filter(value => {
+        try { return new URL(value).hostname !== "preview.redd.it"; } catch { return false; }
+      });
+      return [...originals, ...values.filter(Boolean)].map(value => imageOriginal(value)).find(Boolean);
+    }
+
+    function manifests(element) {
+      const nodes = [element, ...element.querySelectorAll("shreddit-player[src], video[src], source[src]")];
+      const sources = new Map();
+      for (const node of nodes) {
+        const url = usableVideoUrl(node.getAttribute("src"));
+        if (!url) continue;
+        const type = {m3u8: "hls", mpd: "dash"}[new URL(url).pathname.split(".").pop()];
+        if (type) sources.set(type, {type, url});
+      }
+      return [...sources.values()];
+    }
+
+    function galleryMedia(card, entry) {
+      const carousel = card.querySelector("gallery-carousel");
+      if (!carousel) return false;
+      const slides = [...carousel.querySelectorAll('li[slot^="page-"]')];
+      const positions = slides.map(slide => Number(slide.getAttribute("slot").slice(5)));
+      const declaredCount = Number(carousel.querySelector("faceplate-pagination-indicator[pages]")?.getAttribute("pages") ||
+        card.querySelector("faceplate-pagination-indicator[pages]")?.getAttribute("pages"));
+      // Reddit's hydrated carousel can expose the complete ordered slot list
+      // even when its pagination indicator lives in a shadow root.
+      const count = declaredCount || (positions.every((position, index) => position === index + 1) ? positions.length : 0);
+      if (!Number.isSafeInteger(count) || count <= 0) return true;
+      entry.gallerySize = Math.max(entry.gallerySize, count);
+      for (const slide of slides) {
+        const match = /^page-([1-9]\d*)$/.exec(slide.getAttribute("slot"));
+        if (!match) continue;
+        const index = Number(match[1]);
+        entry.gallerySize = Math.max(entry.gallerySize, index);
+        const image = [...slide.querySelectorAll("img")].find(img => imageFrom(img));
+        if (image) entry.sources.set(`image-${index}`, {type: "image", index, url: imageFrom(image)});
+        else for (const item of manifests(slide)) entry.sources.set(`${item.type}-${index}`, {...item, index});
+      }
+      return true;
+    }
+
+    function richMedia(card, entry) {
+      const body = card.querySelector('shreddit-post-text-body, [slot="text-body"]');
+      if (!body) return;
+      const items = [];
+      const seen = new Set();
+      for (const element of body.querySelectorAll("img, shreddit-player, video")) {
+        if (element.closest("shreddit-player") && element.tagName !== "SHREDDIT-PLAYER") continue;
+        const item = element.tagName === "IMG" ? [{type: "image", url: imageFrom(element)}] : manifests(element);
+        if (!item.length || !item[0].url) return; // Keep incomplete posts unresolved.
+        if (!seen.has(item[0].url)) items.push(item);
+        seen.add(item[0].url);
+      }
+      if (!items.length) return;
+      entry.gallerySize = items.length;
+      for (const [position, sources] of items.entries()) {
+        for (const item of sources) entry.sources.set(`${item.type}-${position + 1}`, {...item, index: position + 1});
+      }
+    }
+
+    function captureMedia(card, entry) {
+      const kind = entry.attributes["post-type"];
+      if (kind === "gallery" || kind === "crosspost") {
+        if (galleryMedia(card, entry)) return;
+      }
+      if (["multi_media", "text"].includes(kind)) {
+        richMedia(card, entry);
+        return;
+      }
+      if (["video", "gif", "crosspost"].includes(kind)) {
+        for (const item of manifests(card)) entry.sources.set(item.type, item);
+      }
+      if (kind === "crosspost" && !entry.sources.size) {
+        const media = card.querySelector('img.media-lightbox-img, img[slot="image"]');
+        const url = media && imageFrom(media);
+        if (url) entry.sources.set("image", {type: "image", url});
+      }
+    }
+
+    function hasMediaElements(card) {
+      return Boolean(card.querySelector(
+        'gallery-carousel, shreddit-player, shreddit-media-ui, video, audio, iframe, embed, object, ' +
+        'img.media-lightbox-img, img[slot="image"], [slot="post-media"]'
+      ));
+    }
+
+    function confirmedTextOnly(card, source) {
+      if (!["text", "multi_media"].includes(source.attributes["post-type"]) || source.gallerySize || source.sources.size) return false;
+      const body = card.querySelector('shreddit-post-text-body, [slot="text-body"]');
+      if (!body?.textContent.trim()) return false;
+      if (body.querySelector("img, picture, figure, video, audio, source, iframe, embed, object, shreddit-player, gallery-carousel, faceplate-partial, [data-media-id], [data-lazy-src]")) return false;
+      if (hasMediaElements(card)) return false;
+      return ![...body.querySelectorAll("a[href]")].some(link => {
+        try {
+          const url = new URL(link.getAttribute("href"), location.origin);
+          return ["i.redd.it", "v.redd.it", "i.imgur.com", "preview.redd.it"].includes(url.hostname) ||
+            /\.(?:jpe?g|png|gif|webp|avif|mp4|webm|mov|m3u8|mpd)$/i.test(url.pathname);
+        } catch { return true; }
+      });
+    }
+
+    function confirmedRemoved(card, source) {
+      if (source.gallerySize || source.sources.size || hasMediaElements(card)) return false;
+      if (imageOriginal(source.attributes["content-href"]) || usableVideoUrl(source.attributes["content-href"])) {
+        return false;
+      }
+      const author = source.attributes.author || "";
+      const text = card.textContent || "";
+      if (author === "[deleted]" && /post has been removed|was deleted by the person|deleted by user/i.test(text)) {
+        return true;
+      }
+      return Boolean(card.querySelector('[slot="post-removed-banner"], shreddit-post-removal-banner')) ||
+        /sorry,\s*this post has been removed|sorry,\s*this post was deleted/i.test(text);
+    }
+
+    function complete(entry) {
+      if (entry.attributes["data-no-media"] === "true" && !entry.gallerySize && !entry.sources.size) return true;
+      if (entry.attributes["post-type"] === "crosspost" && entry.attributes["data-resolved-post-type"] === "link" &&
+          entry.attributes["content-href"]) {
+        return true;
+      }
+      if (entry.gallerySize) {
+        const positions = new Set([...entry.sources.values()].map(item => item.index));
+        return Array.from({length: entry.gallerySize}, (_, index) => index + 1).every(index => positions.has(index));
+      }
+      return entry.sources.size > 0 || Boolean(
+        imageOriginal(entry.attributes["content-href"]) ||
+        usableVideoUrl(entry.attributes["content-href"])
+      );
+    }
+
+    function postId(value) {
+      return /\/(?:comments|gallery)\/([a-z0-9]+)(?:\/|$)/i.exec(value || "")?.[1]?.toLowerCase();
+    }
+
+    function inertHTML(html) {
+      const template = document.createElement("template");
+      template.innerHTML = html;
+      return template.content;
+    }
+
+    async function enrich(entries) {
+      const recoverableKinds = new Set(["crosspost", "multi_media", "gallery", "video", "gif"]);
+      const needed = entries.filter(entry => recoverableKinds.has(entry.attributes["post-type"]) && !complete(entry));
+      let blocked = false;
+      for (const [index, entry] of needed.entries()) {
+        status.textContent = `Recovering post ${index + 1} of ${needed.length}…`;
+        const a = entry.attributes;
+        const reference = a["post-type"] === "crosspost" ? a["content-href"] : a.permalink;
+        const id = postId(reference);
+        if (!id) continue;
+        try {
+          const response = await fetch(`/comments/${id}/`, {credentials: "same-origin", signal: AbortSignal.timeout(25000)});
+          if ([403, 429].includes(response.status)) {
             blocked = true;
             break;
           }
+          if (!response.ok) continue;
+          const page = await response.text();
+          const card = [...inertHTML(page).querySelectorAll("shreddit-post")].find(
+            candidate => candidate.getAttribute("post-id")?.toLowerCase() === `t3_${id}` ||
+              postId(candidate.getAttribute("permalink")) === id);
+          if (!card) {
+            if (/blocked by network security|access denied|you['’]ve been blocked/i.test(page)) {
+              blocked = true;
+              break;
+            }
+            continue;
+          }
+          const source = {
+            attributes: Object.fromEntries([...card.attributes].map(attr => [attr.name, attr.value])),
+            gallerySize: 0,
+            sources: new Map(),
+          };
+          captureMedia(card, source);
+          if (!entry.gallerySize && !entry.sources.size && (confirmedTextOnly(card, source) || confirmedRemoved(card, source))) {
+            a["data-no-media"] = "true";
+            continue;
+          }
+          const targetType = source.attributes["post-type"];
+          const targetHref = source.attributes["content-href"];
+          const direct = imageOriginal(targetHref);
+          const video = usableVideoUrl(targetHref);
+          if (["image", "gif", "video"].includes(targetType) && (direct || video)) {
+            a["content-href"] = direct || video;
+            a["data-resolved-post-type"] = targetType;
+          } else if (a["post-type"] === "crosspost" && targetType === "link" && targetHref) {
+            a["content-href"] = direct || targetHref;
+            a["data-resolved-post-type"] = "link";
+          }
+          if (complete(source)) {
+            entry.gallerySize = source.gallerySize;
+            entry.sources = source.sources;
+            if (targetType) a["data-resolved-post-type"] = targetType;
+          }
+        } catch (error) {
+          console.warn("Saved media recovery:", id, error.message);
+        } finally {
+          if (index < needed.length - 1) await new Promise(resolve => setTimeout(resolve, 3000 + Math.random() * 3000));
+        }
+      }
+      const remaining = needed.filter(entry => !complete(entry)).length;
+      const noMedia = needed.filter(entry => entry.attributes["data-no-media"] === "true").length;
+      return {recovered: needed.length - remaining - noMedia, noMedia, remaining, blocked};
+    }
+
+    function parseFeedIndex(value) {
+      return /^\d+$/.test(value ?? "") ? Number(value) : null;
+    }
+
+    function isPromotedPost(card) {
+      return card.hasAttribute("is-promoted") && card.getAttribute("is-promoted") !== "false";
+    }
+
+    function recordSkippedSlot(element) {
+      if (element.nodeType !== Node.ELEMENT_NODE) return;
+      const idx = parseFeedIndex(element.getAttribute("feedindex"));
+      if (idx === null) return;
+      if (element.matches("shreddit-post")) {
+        if (isPromotedPost(element)) skippedIndices.add(idx);
+        return;
+      }
+      const hasRegularPost = [...element.querySelectorAll("shreddit-post")].some(post => !isPromotedPost(post));
+      if (hasRegularPost) return;
+      const isNonPost = element.matches(NON_POST_SELECTOR) ||
+        Boolean(element.querySelector(NON_POST_SELECTOR)) ||
+        [...element.querySelectorAll("shreddit-post")].some(isPromotedPost);
+      if (isNonPost) skippedIndices.add(idx);
+    }
+
+    function collect(card) {
+      if (!card.matches("shreddit-post")) return;
+      if (card.parentElement?.closest("shreddit-post")) return;
+      if (isPromotedPost(card)) {
+        const promotedIdx = parseFeedIndex(card.getAttribute("feedindex") ?? card.closest("[feedindex]")?.getAttribute("feedindex"));
+        if (promotedIdx !== null) skippedIndices.add(promotedIdx);
+        unidentifiedCards.delete(card);
+        return;
+      }
+      const id = postId(card.getAttribute("permalink")) ||
+        /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
+      if (!id) {
+        unidentifiedCards.add(card);
+        return;
+      }
+      unidentifiedCards.delete(card);
+      const entry = cards.get(id) ?? {
+        id,
+        attributes: {"post-id": `t3_${id}`},
+        gallerySize: 0,
+        sources: new Map(),
+      };
+      for (const name of POST_ATTRIBUTES) {
+        if (!card.hasAttribute(name)) continue;
+        const value = card.getAttribute(name);
+        // Guard against dehydrated virtualized skeletons overwriting captured metadata with empty strings.
+        if (value || !(name in entry.attributes)) {
+          entry.attributes[name] = value;
+        }
+      }
+      captureMedia(card, entry);
+      cards.set(id, entry);
+    }
+
+    function collectFrom(node) {
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (node.matches("shreddit-post")) collect(node);
+      if (node.hasAttribute("feedindex")) recordSkippedSlot(node);
+      if (node.matches(NON_POST_SELECTOR)) {
+        const container = node.closest("[feedindex]");
+        if (container) recordSkippedSlot(container);
+      }
+      node.querySelectorAll("shreddit-post").forEach(collect);
+      node.querySelectorAll("[feedindex]").forEach(recordSkippedSlot);
+      node.querySelectorAll(NON_POST_SELECTOR).forEach(el => {
+        const container = el.closest("[feedindex]");
+        if (container) recordSkippedSlot(container);
+      });
+    }
+
+    function position(entry) {
+      const idx = parseFeedIndex(entry.attributes.feedindex);
+      return idx === null ? Infinity : idx;
+    }
+
+    function orderedEntries() {
+      return Array.from(cards.values()).sort((left, right) => position(left) - position(right));
+    }
+
+    function analyzeCoverage(entries) {
+      const postIndices = new Set();
+      let duplicateIndexCount = 0;
+      let missingIndexCount = 0;
+      for (const entry of entries) {
+        const idx = parseFeedIndex(entry.attributes.feedindex);
+        if (idx === null) missingIndexCount += 1;
+        else if (postIndices.has(idx)) duplicateIndexCount += 1;
+        else postIndices.add(idx);
+      }
+      const effectiveSkipped = new Set([...skippedIndices].filter(idx => !postIndices.has(idx)));
+      const firstIndex = entries.length ? parseFeedIndex(entries[0].attributes.feedindex) : null;
+      const missingTopIndices = [];
+      if (firstIndex !== null) {
+        for (let slot = 0; slot < firstIndex; slot += 1) {
+          if (!effectiveSkipped.has(slot)) missingTopIndices.push(slot);
+        }
+      }
+      const startsAtTop = entries.length > 0 && firstIndex !== null && missingTopIndices.length === 0;
+
+      const internalGaps = [];
+      for (let i = 0; i < entries.length - 1; i += 1) {
+        const prevIdx = parseFeedIndex(entries[i].attributes.feedindex);
+        const nextIdx = parseFeedIndex(entries[i + 1].attributes.feedindex);
+        if (prevIdx === null || nextIdx === null) {
+          internalGaps.push({
+            newerId: entries[i].id,
+            olderId: entries[i + 1].id,
+            missingIndices: [],
+          });
           continue;
         }
-        const source = {attributes: Object.fromEntries([...card.attributes].map(attr => [attr.name, attr.value])), gallerySize: 0, sources: new Map()};
-        captureMedia(card, source);
-        if (!entry.gallerySize && !entry.sources.size && confirmedTextOnly(card, source)) {
-          a["data-no-media"] = "true";
-          continue;
+        const missing = [];
+        for (let slot = prevIdx + 1; slot < nextIdx; slot += 1) {
+          if (!effectiveSkipped.has(slot)) missing.push(slot);
         }
-        const targetType = source.attributes["post-type"];
-        const direct = imageOriginal(source.attributes["content-href"]);
-        const video = directUrl(source.attributes["content-href"], "v.redd.it");
-        if (["image", "gif", "video"].includes(targetType) && (direct || video)) {
-          a["content-href"] = direct || video;
-          a["data-resolved-post-type"] = targetType;
+        if (missing.length) {
+          internalGaps.push({
+            newerId: entries[i].id,
+            olderId: entries[i + 1].id,
+            missingIndices: missing,
+          });
         }
-        if (complete(source)) {
-          entry.gallerySize = source.gallerySize;
-          entry.sources = source.sources;
-          if (targetType) a["data-resolved-post-type"] = targetType;
+      }
+
+      const unidentifiedCount = unidentifiedCards.size;
+      const warnings = [];
+      if (entries.length > 0 && !startsAtTop) {
+        if (firstIndex === null) {
+          warnings.push("top post is missing feedindex (cannot verify start of Saved)");
+        } else {
+          warnings.push(
+            `missing top of Saved: first captured slot is #${firstIndex} ` +
+            `(${missingTopIndices.length} unaccounted slot(s) above it — scroll to the very top)`
+          );
         }
-      } catch (error) {
-        console.warn("Saved media recovery:", id, error.message);
-      } finally {
-        if (index < needed.length - 1) await new Promise(resolve => setTimeout(resolve, 3000 + Math.random() * 3000));
       }
-    }
-    const remaining = needed.filter(entry => !complete(entry)).length;
-    const noMedia = needed.filter(entry => entry.attributes["data-no-media"] === "true").length;
-    return {recovered: needed.length - remaining - noMedia, noMedia, remaining, blocked};
-  }
-
-  function collect(card) {
-    if (!card.matches("shreddit-post")) return;
-    if (card.parentElement?.closest("shreddit-post")) return;
-    if (card.hasAttribute("is-promoted") && card.getAttribute("is-promoted") !== "false") return;
-    const id = card.getAttribute("permalink")?.match(/\/comments\/([a-z0-9]+)(?:\/|$)/i)?.[1];
-    if (!id) return;
-    const attributes = Object.fromEntries(postAttributes
-      .filter((name) => card.hasAttribute(name))
-      .map((name) => [name, card.getAttribute(name)]));
-    const entry = cards.get(id) ?? {
-      attributes: { "post-id": `t3_${id}` }, gallerySize: 0, sources: new Map(),
-    };
-    Object.assign(entry.attributes, attributes);
-    captureMedia(card, entry);
-    cards.set(id, entry);
-  }
-
-  function collectFrom(node) {
-    if (node.nodeType !== Node.ELEMENT_NODE) return;
-    if (node.matches("shreddit-post")) collect(node);
-    node.querySelectorAll("shreddit-post").forEach(collect);
-  }
-
-  function position(entry) {
-    const index = entry.attributes.feedindex;
-    return /^\d+$/.test(index ?? "") ? Number(index) : Infinity;
-  }
-
-  let busy = false;
-  function updateStatus() {
-    if (busy) return;
-    save.disabled = cards.size === 0;
-    const indices = Array.from(cards.values(), position).filter(Number.isFinite);
-    const first = indices.length ? Math.min(...indices) : undefined;
-    status.textContent = first > 1
-      ? `${cards.size} posts captured from position ${first}. Return to the top to capture earlier posts.`
-      : `${cards.size} posts captured`;
-  }
-
-  function collectVisibleCards() {
-    collectFrom(feed);
-    updateStatus();
-  }
-
-  const observer = new MutationObserver((mutations) => {
-    const changed = new Set();
-    for (const mutation of mutations) {
-      const card = mutation.target.closest?.("shreddit-post");
-      if (card) changed.add(card);
-      if (mutation.type === "childList") {
-        mutation.addedNodes.forEach(collectFrom);
-        mutation.removedNodes.forEach(collectFrom);
+      if (internalGaps.length) {
+        const totalMissing = internalGaps.reduce((sum, gap) => sum + gap.missingIndices.length, 0);
+        warnings.push(
+          `${internalGaps.length} internal feed gap(s)` +
+          (totalMissing ? ` (${totalMissing} missing slot(s))` : "") +
+          " — scroll back over the gap before saving"
+        );
       }
-    }
-    changed.forEach(collect);
-    updateStatus();
-  });
-  observer.observe(feed, {
-    childList: true, subtree: true, attributes: true,
-    attributeFilter: ["feedindex", "permalink", "src", "pages"],
-  });
-  collectVisibleCards();
-
-  function exportEntries(entries) {
-    const snapshot = document.implementation.createHTMLDocument("Captured Reddit Saved posts");
-    const capturedAt = new Date().toISOString();
-    snapshot.documentElement.setAttribute("data-captured-at", capturedAt);
-    for (const entry of entries) {
-      const card = snapshot.createElement("shreddit-post");
-      for (const [key, value] of Object.entries(entry.attributes)) card.setAttribute(key, value);
-      if (entry.gallerySize) card.setAttribute("data-gallery-size", entry.gallerySize);
-      for (const {type, index, url} of entry.sources.values()) {
-        const media = snapshot.createElement("a");
-        media.setAttribute("data-reddit-media", type);
-        if (index) media.setAttribute("data-gallery-index", index);
-        media.setAttribute("href", url);
-        card.append(media);
+      if (duplicateIndexCount) {
+        warnings.push(`${duplicateIndexCount} duplicate feedindex value(s)`);
       }
-      snapshot.body.append(card);
-    }
-    const blob = new Blob(["<!doctype html>\n", snapshot.documentElement.outerHTML], {type: "text/html;charset=utf-8"});
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `reddit-saved-${capturedAt.replace(/[:.]/g, "-")}.html`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
+      if (missingIndexCount) {
+        warnings.push(`${missingIndexCount} post(s) missing feedindex`);
+      }
+      if (unidentifiedCount) {
+        warnings.push(`${unidentifiedCount} unidentified post card(s)`);
+      }
 
-  save.addEventListener("click", async () => {
-    if (busy) return;
-    collectVisibleCards();
-    const entries = Array.from(cards.values()).sort((left, right) => position(left) - position(right));
-    busy = true;
-    save.disabled = true;
-    try {
-      const result = await enrich(entries);
-      exportEntries(entries);
-      status.textContent = `${entries.length} posts saved. ${result.recovered} sources recovered, ${result.noMedia} text-only, ${result.remaining} still unresolved.${result.blocked ? " Reddit stopped recovery." : ""}`;
-    } finally {
-      busy = false;
+      return {
+        startsAtTop,
+        effectiveSkipped: [...effectiveSkipped].sort((a, b) => a - b),
+        internalGaps,
+        missingIndexCount,
+        unidentifiedCount,
+        warnings,
+      };
+    }
+
+    let busy = false;
+    function updateStatus() {
+      if (busy) return;
       save.disabled = cards.size === 0;
+      const entries = orderedEntries();
+      const coverage = analyzeCoverage(entries);
+      if (coverage.warnings.length) {
+        control.style.cssText = ALERT_STYLE;
+        status.textContent = `WARNING (${entries.length} posts): ${coverage.warnings.join("; ")}.`;
+      } else {
+        control.style.cssText = NORMAL_STYLE;
+        status.textContent = entries.length
+          ? `${entries.length} posts captured (contiguous from top #0)`
+          : "0 posts captured";
+      }
     }
-  });
+
+    function collectVisibleCards() {
+      collectFrom(feed);
+      updateStatus();
+    }
+
+    const observer = new MutationObserver((mutations) => {
+      const changed = new Set();
+      for (const mutation of mutations) {
+        const card = mutation.target.closest?.("shreddit-post");
+        if (card) changed.add(card);
+        const slot = mutation.target.closest?.("[feedindex]");
+        if (slot) recordSkippedSlot(slot);
+        if (mutation.type === "childList") {
+          mutation.addedNodes.forEach(collectFrom);
+          mutation.removedNodes.forEach(collectFrom);
+        }
+      }
+      changed.forEach(collect);
+      updateStatus();
+    });
+    observer.observe(feed, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ["feedindex", "permalink", "post-id", "src", "pages"],
+    });
+    collectVisibleCards();
+
+    function normalizeSubreddit(entry) {
+      const raw = (entry.attributes["subreddit-prefixed-name"] || "").trim();
+      if (raw) {
+        if (/^r\//i.test(raw)) return raw.slice(2);
+        if (/^u\//i.test(raw)) return `u_${raw.slice(2)}`;
+        if (/^user\//i.test(raw)) return `u_${raw.slice(5)}`;
+        return raw;
+      }
+      const permalink = entry.attributes.permalink || "";
+      const match = /^\/(r|u|user)\/([A-Za-z0-9_]+)\/(?:comments|gallery)\//i.exec(permalink);
+      if (!match) return "";
+      return match[1].toLowerCase() === "r" ? match[2] : `u_${match[2]}`;
+    }
+
+    function normalizeAuthor(raw) {
+      const cleaned = (raw || "").trim().replace(/^u\//i, "");
+      if (cleaned === "[deleted]" || /^[A-Za-z0-9_-]{1,32}$/.test(cleaned)) return cleaned;
+      return "";
+    }
+
+    function normalizeTimestamp(raw) {
+      if (!raw || !/(?:Z|[+-]\d\d:?\d\d)$/i.test(raw.trim())) return "";
+      const parsed = new Date(raw);
+      return Number.isNaN(parsed.getTime()) ? "" : parsed.toISOString();
+    }
+
+    function buildPayload(entries, coverage, capturedAt) {
+      return {
+        schema_version: 1,
+        captured_at: capturedAt,
+        source: "reddit-saved",
+        starts_at_top: coverage.startsAtTop,
+        skipped_indices: coverage.effectiveSkipped,
+        unidentified_count: coverage.unidentifiedCount,
+        posts: entries.map(entry => {
+          const a = entry.attributes;
+          const sources = [...entry.sources.values()]
+            .map(item => ({kind: item.type, index: item.index || 0, url: item.url}))
+            .sort((left, right) => left.index - right.index || left.kind.localeCompare(right.kind));
+          return {
+            post_id: entry.id,
+            subreddit: normalizeSubreddit(entry),
+            title: (a["post-title"] || "").replace(/\s+/g, " ").trim(),
+            feed_index: parseFeedIndex(a.feedindex),
+            kind: a["post-type"] || "",
+            content_url: a["content-href"] || "",
+            gallery_size: entry.gallerySize || 0,
+            author: normalizeAuthor(a.author),
+            posted_at: normalizeTimestamp(a["created-timestamp"]),
+            sources,
+            no_media: a["data-no-media"] === "true",
+            resolved_kind: a["data-resolved-post-type"] || "",
+          };
+        }),
+      };
+    }
+
+    function exportEntries(entries, coverage) {
+      const capturedAt = new Date().toISOString();
+      const payload = buildPayload(entries, coverage, capturedAt);
+      const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], {type: "application/json;charset=utf-8"});
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `reddit-saved-${capturedAt.replace(/[:.]/g, "-")}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    save.addEventListener("click", async () => {
+      if (busy) return;
+      collectVisibleCards();
+      const entries = orderedEntries();
+      if (!entries.length) return;
+      const coverage = analyzeCoverage(entries);
+      if (coverage.warnings.length) {
+        const proceed = window.confirm(
+          "Capture integrity warning:\n\n" +
+          coverage.warnings.map(item => `- ${item}`).join("\n") +
+          "\n\nThis capture is not a single contiguous block starting from the newest saved post (#0). " +
+          "Save anyway?"
+        );
+        if (!proceed) return;
+      }
+      busy = true;
+      save.disabled = true;
+      try {
+        const result = await enrich(entries);
+        exportEntries(entries, coverage);
+        const summary = `${entries.length} posts saved. ${result.recovered} sources recovered, ` +
+          `${result.noMedia} confirmed empty, ${result.remaining} still unresolved.` +
+          `${result.blocked ? " Reddit stopped recovery." : ""}`;
+        if (coverage.warnings.length) {
+          control.style.cssText = ALERT_STYLE;
+          status.textContent = `WARNING: Saved with coverage issues — ${summary}`;
+        } else {
+          control.style.cssText = NORMAL_STYLE;
+          status.textContent = summary;
+        }
+      } finally {
+        busy = false;
+        save.disabled = cards.size === 0;
+      }
+    });
+  }
+
+  const existingFeed = document.querySelector("shreddit-feed");
+  if (existingFeed && document.body) {
+    mount(existingFeed);
+  } else {
+    const bootObserver = new MutationObserver(() => {
+      const feed = document.querySelector("shreddit-feed");
+      if (feed && document.body) {
+        bootObserver.disconnect();
+        mount(feed);
+      }
+    });
+    bootObserver.observe(document.documentElement, {childList: true, subtree: true});
+  }
 })();

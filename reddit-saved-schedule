@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Process a new local Reddit Saved capture after a cutoff has been set."""
+"""Process pending local Reddit Saved JSON captures oldest-first and track coverage gaps."""
 
 import argparse
 from contextlib import closing
 import fcntl
-import json
 import os
 import shutil
 import sqlite3
@@ -14,13 +13,13 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_STATE, configured_paths, sync_mapping
 from reddit_saved_backup import backup_state
+from reddit_saved_capture import CaptureError, load_capture, record_capture_coverage
+from reddit_saved_config import DEFAULT_MAPPING, DEFAULT_STATE, configured_paths, sync_mapping
 import reddit_saved_metadata as metadata
 
 
 TOOLS = Path(__file__).resolve().parent
-BACKFILL = "all-captured-posts"
 NEEDS_REVIEW = 3
 PENDING = 75
 MAX_LOG_BYTES = 5_000_000
@@ -49,72 +48,86 @@ def rotate_log(log_path, max_bytes=MAX_LOG_BYTES):
         return False
 
 
+def _log_coverage_update(snapshot, capture, update):
+    if not capture.starts_at_top:
+        log(
+            f"WARNING: {snapshot.name} did not start at the top of Saved (slot 0); "
+            f"latest top post was not updated."
+        )
+    if capture.unidentified_count:
+        log(
+            f"WARNING: {snapshot.name} had {capture.unidentified_count} unidentified post card(s); "
+            f"existing open coverage gaps were not closed."
+        )
+    for newer_id, older_id in update.closed_gaps:
+        log(f"Closed coverage gap ({newer_id} -> {older_id}).")
+    for (old_n, old_o), (new_n, new_o) in update.shrunk_gaps:
+        log(f"Shrank coverage gap ({old_n} -> {old_o}) to ({new_n} -> {new_o}).")
+    for newer_id, older_id, reason in update.opened_gaps:
+        log(f"WARNING: Opened coverage gap ({newer_id} -> {older_id}): {reason}.")
+    if update.open_gaps:
+        summary = ", ".join(f"{newer_id}->{older_id}" for newer_id, older_id, *_ in update.open_gaps)
+        log(f"WARNING: {len(update.open_gaps)} coverage gap(s) remain open: {summary}")
+    top_note = update.new_top or "unset"
+    kind_note = "historical capture" if update.historical else f"latest top post: {top_note}"
+    log(f"Processed {snapshot.name} ({len(capture.posts)} post(s); {kind_note}).")
+
+
 def process(inbox, state, queue, mapping):
-    cutoff_file = state / "cutoff.txt"
-    cutoff = cutoff_file.read_text(encoding="utf-8").strip() if cutoff_file.is_file() else ""
-    processed = inbox / "Processed"
-    # Recognize captures completed by earlier installations as well.
-    last_processed = max((path.name for folder in (processed, state / "processed")
-                          for path in folder.glob("reddit-saved-*.html")), default="")
-    captures = sorted(path for path in inbox.glob("reddit-saved-*.html") if path.name > last_processed)
-    if not cutoff:
-        if captures:
-            log(f"Waiting for initial cutoff in cutoff.txt; {len(captures)} capture(s) pending in {inbox}.")
-        return 0
+    legacy_html = sorted(inbox.glob("reddit-saved-*.html"))
+    if legacy_html:
+        log(
+            f"WARNING: Ignoring {len(legacy_html)} legacy HTML file(s) in {inbox}; "
+            f"use reddit-saved-capture.js for JSON captures or run convert-legacy-captures."
+        )
+    captures = sorted(inbox.glob("reddit-saved-*.json"))
     if not captures:
         return 0
     if not queue.parent.is_dir():
         log(f"Queue parent folder is unavailable: {queue.parent}")
         return 1
 
-    backfill = cutoff == BACKFILL
-    snapshot = captures[0] if backfill else captures[-1]
-    plan = subprocess.run(
-        [TOOLS / "reddit-saved-links", "--media-plan", snapshot],
-        text=True, stdout=subprocess.PIPE,
-    )
-    if plan.returncode:
-        return plan.returncode
-    posts = [json.loads(line) for line in plan.stdout.split("\n") if line]
+    processed = inbox / "Processed"
+    for snapshot in captures:
+        try:
+            capture = load_capture(snapshot)
+        except CaptureError as error:
+            log(f"Invalid capture {snapshot.name}: {error}")
+            return 1
 
-    selection = ["--all"] if backfill else ["--cutoff", cutoff]
-    result = subprocess.run([
-        TOOLS / "reddit-saved-download", *selection, "--state", state,
-        "--queue", queue, "--mapping", mapping, snapshot,
-    ])
-    if result.returncode not in (0, NEEDS_REVIEW):
-        return result.returncode
+        destination = processed / snapshot.name
+        if destination.exists():
+            log(f"Processed filename already exists: {snapshot.name}")
+            return 1
 
-    if backfill:
-        indices = [post["feed_index"] for post in posts]
-    else:
-        list_check = subprocess.run(
-            [TOOLS / "reddit-saved-links", "--cutoff", cutoff, "--media-plan", snapshot],
-            text=True, stdout=subprocess.PIPE,
-        )
-        if list_check.returncode:
-            return list_check.returncode
-        selected = [json.loads(line) for line in list_check.stdout.split("\n") if line]
-        indices = [post["feed_index"] for post in posts[:len(selected) + 1]]
-    if indices and all(isinstance(index, int) for index in indices):
-        if indices != list(range(indices[0], indices[0] + len(indices))):
-            if not backfill:
-                log(f"{snapshot.name} has gaps before the cutoff. Kept the existing cutoff.")
-                return 1
-            log(f"{snapshot.name} has gaps in the feed indices.")
-    if result.returncode == NEEDS_REVIEW:
-        log(f"{snapshot.name}: some posts or source items need review. See the preceding log entries.")
+        result = subprocess.run([
+            TOOLS / "reddit-saved-download", "--state", state,
+            "--queue", queue, "--mapping", mapping, snapshot,
+        ])
+        if result.returncode not in (0, NEEDS_REVIEW):
+            return result.returncode
+        if result.returncode == NEEDS_REVIEW:
+            log(f"{snapshot.name}: some posts or source items need review. See the preceding log entries.")
 
-    processed.mkdir(exist_ok=True)
-    destination = processed / snapshot.name
-    if destination.exists():
-        log(f"Processed filename already exists: {snapshot.name}")
-        return 1
-    next_cutoff = state / ".cutoff-next"
-    next_cutoff.write_text(posts[0]["post_id"] + "\n", encoding="utf-8")
-    next_cutoff.replace(cutoff_file)
-    snapshot.rename(destination)
-    log(f"Processed {snapshot.name}. Updated cutoff to {posts[0]['post_id']}.")
+        try:
+            with (state / "run.lock").open("a") as run_lock:
+                fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with closing(sqlite3.connect(state / "archive.sqlite3")) as db:
+                    update = record_capture_coverage(db, capture)
+        except BlockingIOError:
+            log(f"Deferred coverage update for {snapshot.name} because a downloader or organizer is active.")
+            return PENDING
+        except (OSError, sqlite3.Error) as error:
+            log(f"Could not update coverage state for {snapshot.name}: {error}")
+            return 1
+
+        try:
+            processed.mkdir(exist_ok=True)
+            snapshot.rename(destination)
+        except OSError as error:
+            log(f"Could not move processed capture {snapshot.name}: {error}")
+            return 1
+        _log_coverage_update(snapshot, capture, update)
     return 0
 
 

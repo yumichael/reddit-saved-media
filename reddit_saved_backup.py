@@ -73,8 +73,7 @@ def snapshot_archive(source, destination):
 def backup_state(state, backup, mapping):
     """Back up completed local state while the caller holds the downloader lock."""
     archive = state / "archive.sqlite3"
-    cutoff = state / "cutoff.txt"
-    if not archive.is_file() or not cutoff.is_file():
+    if not archive.is_file():
         return False
 
     backup.mkdir(exist_ok=True)
@@ -93,7 +92,7 @@ def backup_state(state, backup, mapping):
             raise OSError(f"Backup deferred because organizer mapping is unavailable: {mapping}")
 
         snapshot_archive(archive, staging / archive.name)
-        inputs = {"cutoff.txt": cutoff, "picture-only-posts.txt": state / "picture-only-posts.txt",
+        inputs = {"picture-only-posts.txt": state / "picture-only-posts.txt",
                   "organize.toml": mapping, "paths.json": state / "paths.json"}
         inputs.update((path.name, path) for path in state.glob("queue-creation-dates-before-*.json"))
         for name, source in inputs.items():
