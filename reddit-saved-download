@@ -84,6 +84,8 @@ def confirmed_external_link(post):
     return (
         post["kind"] == "crosspost"
         and post.get("resolved_kind") == "link"
+        and not post["sources"]
+        and not post["gallery_size"]
         and bool(post["content_url"])
         and not image_source(post["content_url"])
         and not video_manifests(post["content_url"])
@@ -149,6 +151,21 @@ def resolve_crosspost(post, by_id, visited=frozenset()):
                 "sources": original["sources"],
                 "gallery_size": original["gallery_size"],
                 "resolved_kind": resolved_kind,
+            }
+        if confirmed_empty(original):
+            return post | {
+                "content_url": original["content_url"],
+                "sources": [],
+                "gallery_size": 0,
+                "no_media": True,
+                "resolved_kind": original.get("resolved_kind") or original["kind"],
+            }
+        if (original["kind"] == "link" or confirmed_external_link(original)) and original["content_url"]:
+            return post | {
+                "content_url": original["content_url"],
+                "sources": [],
+                "gallery_size": 0,
+                "resolved_kind": "link",
             }
     return post
 

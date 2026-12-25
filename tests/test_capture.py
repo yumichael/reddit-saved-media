@@ -167,13 +167,28 @@ def test_coverage_ledger_opens_and_closes_gaps_with_direct_evidence(tmp_path):
     assert u4.advanced_top is False
     assert capture_mod.get_coverage_state(db)[0] == "p0"
 
-    # 5. Clean mid-feed capture bridging p2 -> p5 directly closes (p2, p5) without changing latest_top.
+    # 4b. A stale capture older than the gap's opened_at cannot close (p2, p5).
+    u4b = write_and_record(
+        "c4b.json",
+        [
+            make_post_data("p2", feed_index=2),
+            make_post_data("p4", feed_index=3),
+            make_post_data("p5", feed_index=4),
+            make_post_data("p6", feed_index=5),
+        ],
+        captured_at="2026-12-24T10:30:00Z",
+    )
+    assert u4b.closed_gaps == ()
+    assert [(n, o) for n, o, *_ in u4b.open_gaps] == [("p2", "p5")]
+
+    # 5. Clean mid-feed capture bridging p2 -> (p5, p6) directly closes (p2, p5) without changing latest_top.
     u5 = write_and_record(
         "c5.json",
         [
             make_post_data("p2", feed_index=2),
             make_post_data("p4", feed_index=3),
             make_post_data("p5", feed_index=4),
+            make_post_data("p6", feed_index=5),
         ],
         captured_at="2026-12-24T14:00:00Z",
     )
@@ -255,4 +270,68 @@ def test_coverage_ledger_anchor_window_resaved_top_unsaved_top_and_historical_dr
     )
     assert ("n2", "b") not in u_no_false_close.closed_gaps
     assert any((n, o) == ("n2", "b") for n, o, *_ in u_no_false_close.open_gaps)
+    db.close()
+
+
+def test_coverage_ledger_surviving_anchors_singleton_baseline_and_internal_gaps_below_overlap(tmp_path):
+    db = sqlite3.connect(":memory:")
+
+    def write_and_record(name, posts, *, captured_at):
+        path = tmp_path / name
+        path.write_text(make_capture_json(posts, captured_at=captured_at), encoding="utf-8")
+        return capture_mod.record_capture_coverage(db, capture_mod.load_capture(path))
+
+    # Singleton baseline [s0] does NOT advance when re-capturing [s0] alone (preserves uncertainty).
+    u1 = write_and_record("s1.json", [make_post_data("s0", feed_index=0)], captured_at="2026-12-24T08:00:00Z")
+    assert u1.advanced_top is True
+    u2 = write_and_record("s2.json", [make_post_data("s0", feed_index=0)], captured_at="2026-12-24T08:30:00Z")
+    assert u2.advanced_top is False
+    assert capture_mod.get_coverage_state(db)[1] == "2026-12-24T08:00:00+00:00"
+
+    # Upgrading from singleton with [a@0, b@1, c@2] when s0 is absent opens (c, s0) and stores 3 anchors [a, b, c].
+    u3 = write_and_record(
+        "s3.json",
+        [make_post_data("a", feed_index=0), make_post_data("b", feed_index=1), make_post_data("c", feed_index=2)],
+        captured_at="2026-12-24T09:00:00Z",
+    )
+    assert capture_mod.get_coverage_state(db)[2] == ("a", "b", "c")
+
+    # Unsave a, take a short capture [n1, n2] -> opens (n2, a) with older_anchors=[a, b, c].
+    u4 = write_and_record(
+        "s4.json",
+        [make_post_data("n1", feed_index=0), make_post_data("n2", feed_index=1)],
+        captured_at="2026-12-24T10:00:00Z",
+    )
+    assert [(n, o) for n, o, _ in u4.opened_gaps] == [("n2", "a")]
+
+    # Later clean run [n0, n1, n2, n3, b, c] closes (n2, a) via surviving ordered anchors (b, c) even though a is gone!
+    u5 = write_and_record(
+        "s5.json",
+        [
+            make_post_data("n0", feed_index=0),
+            make_post_data("n1", feed_index=1),
+            make_post_data("n2", feed_index=2),
+            make_post_data("n3", feed_index=3),
+            make_post_data("b", feed_index=4),
+            make_post_data("c", feed_index=5),
+        ],
+        captured_at="2026-12-24T11:00:00Z",
+    )
+    assert ("n2", "a") in u5.closed_gaps
+
+    # Internal gap below matched top anchors (c@5 -> d@7) is still recorded because c..d was never proven covered.
+    u6 = write_and_record(
+        "s6.json",
+        [
+            make_post_data("top", feed_index=0),
+            make_post_data("n0", feed_index=1),
+            make_post_data("n1", feed_index=2),
+            make_post_data("c", feed_index=3),
+            make_post_data("d", feed_index=5),
+        ],
+        captured_at="2026-12-24T12:00:00Z",
+    )
+    assert [(n, o) for n, o, _ in u6.opened_gaps] == [("c", "d")]
+    # Anchor window retains up to 10 posts from capture.posts even when an internal gap splits the capture.
+    assert capture_mod.get_coverage_state(db)[2] == ("top", "n0", "n1", "c", "d")
     db.close()

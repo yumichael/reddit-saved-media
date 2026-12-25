@@ -363,8 +363,8 @@
         /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
       const idx = parseFeedIndex(card.getAttribute("feedindex"));
       if (!id) {
-        // Ignore virtualized teardown of already-identified nodes or placeholder skeletons for captured slots.
-        if (knownCardIds.has(card) || (idx !== null && knownPostIndices.has(idx))) {
+        // Ignore virtualized teardown of already-identified nodes only when index is absent or already captured.
+        if ((idx === null && knownCardIds.has(card)) || (idx !== null && knownPostIndices.has(idx))) {
           unidentifiedCards.delete(card);
           return;
         }
@@ -619,8 +619,28 @@
       };
     }
 
-    function exportEntries(entries, coverage) {
-      const capturedAt = new Date().toISOString();
+    function mergeRecoveredIntoLive(entries) {
+      for (const entry of entries) {
+        const live = cards.get(entry.id);
+        if (!live || complete(live) || !complete(entry)) continue;
+        const a = entry.attributes;
+        if (a["data-no-media"] === "true" && !live.gallerySize && !live.sources.size) {
+          live.attributes["data-no-media"] = "true";
+        }
+        if (a["data-resolved-post-type"]) {
+          live.attributes["data-resolved-post-type"] = a["data-resolved-post-type"];
+        }
+        if (a["content-href"] && a["content-href"] !== live.attributes["content-href"]) {
+          live.attributes["content-href"] = a["content-href"];
+        }
+        if (entry.gallerySize) live.gallerySize = entry.gallerySize;
+        if (entry.sources.size) {
+          live.sources = new Map([...entry.sources.entries()].map(([key, item]) => [key, {...item}]));
+        }
+      }
+    }
+
+    function exportEntries(entries, coverage, capturedAt) {
       const payload = buildPayload(entries, coverage, capturedAt);
       const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], {type: "application/json;charset=utf-8"});
       const url = URL.createObjectURL(blob);
@@ -634,6 +654,7 @@
     save.addEventListener("click", async () => {
       if (busy) return;
       collectVisibleCards();
+      const capturedAt = new Date().toISOString();
       const entries = snapshotEntries(orderedEntries());
       if (!entries.length) return;
       const coverage = analyzeCoverage(entries);
@@ -657,7 +678,8 @@
       save.disabled = true;
       try {
         const result = await enrich(entries);
-        exportEntries(entries, coverage);
+        mergeRecoveredIntoLive(entries);
+        exportEntries(entries, coverage, capturedAt);
         const summary = `${entries.length} posts saved. ${result.recovered} sources recovered, ` +
           `${result.noMedia} confirmed empty, ${result.remaining} still unresolved.` +
           `${result.blocked ? " Reddit stopped recovery." : ""}`;

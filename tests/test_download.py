@@ -68,9 +68,19 @@ def test_media_for_supported_kinds():
     for removed_kind in ("gallery", "video", "gif"):
         assert dl_mod.media_for(_post(f"rem_{removed_kind}", kind=removed_kind, no_media=True)) == []
 
-    # Crosspost resolved to an external non-media link returns empty instead of failing.
+    # Crosspost resolved to an external non-media link returns empty only when no media was captured.
     xp_link = _post("xl1", kind="crosspost", resolved_kind="link", content_url="https://example.com/article")
     assert dl_mod.media_for(xp_link) == []
+    xp_link_with_media = _post(
+        "xl2",
+        kind="crosspost",
+        resolved_kind="link",
+        content_url="https://example.com/article",
+        gallery_size=2,
+        sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}],
+    )
+    with pytest.raises(ValueError, match="gallery or mixed-media"):
+        dl_mod.media_for(xp_link_with_media)
 
     incomplete_gal = _post("g2", kind="gallery", gallery_size=2, sources=[{"kind": "image", "index": 1, "url": "https://i.redd.it/1.jpg"}])
     with pytest.raises(ValueError, match="gallery or mixed-media"):
@@ -83,6 +93,15 @@ def test_resolve_crosspost_from_capture():
     resolved = dl_mod.resolve_crosspost(xp, {"orig1": orig, "xp1": xp})
     assert resolved["content_url"] == "https://i.redd.it/orig1.jpg"
     assert dl_mod.media_for(resolved) == [(0, ["https://i.redd.it/orig1.jpg"])]
+
+    # Crosspost pointing to an external-link original in the same capture resolves to link and clears cleanly.
+    orig_link = _post("orig2", kind="link", content_url="https://example.com/story")
+    xp_link = _post("xp2", kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/orig2/story/")
+    ready, unresolved, resolved_map = dl_mod.plan_items([xp_link, orig_link])
+    assert ready == []
+    assert unresolved == {}
+    assert resolved_map["xp2"]["resolved_kind"] == "link"
+    assert resolved_map["xp2"]["content_url"] == "https://example.com/story"
 
 
 def test_end_to_end_download_deduplication_and_mapping_sync(workspace, stub_tools):

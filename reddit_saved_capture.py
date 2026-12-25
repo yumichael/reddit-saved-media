@@ -272,8 +272,8 @@ def create_coverage_tables(db):
             "captured_at TEXT NOT NULL, "
             "anchor_ids TEXT NOT NULL DEFAULT '[]')"
         )
-        columns = {row[1] for row in db.execute("PRAGMA table_info(coverage_state)")}
-        if "anchor_ids" not in columns:
+        state_columns = {row[1] for row in db.execute("PRAGMA table_info(coverage_state)")}
+        if "anchor_ids" not in state_columns:
             db.execute("ALTER TABLE coverage_state ADD COLUMN anchor_ids TEXT NOT NULL DEFAULT '[]'")
         db.execute(
             "CREATE TABLE IF NOT EXISTS coverage_gaps ("
@@ -282,8 +282,25 @@ def create_coverage_tables(db):
             "opened_at TEXT NOT NULL, "
             "source_capture TEXT NOT NULL, "
             "reason TEXT NOT NULL, "
+            "older_anchors TEXT NOT NULL DEFAULT '[]', "
             "PRIMARY KEY (newer_post_id, older_post_id))"
         )
+        gap_columns = {row[1] for row in db.execute("PRAGMA table_info(coverage_gaps)")}
+        if "older_anchors" not in gap_columns:
+            db.execute("ALTER TABLE coverage_gaps ADD COLUMN older_anchors TEXT NOT NULL DEFAULT '[]'")
+
+
+def _parse_anchor_list(raw, fallback_id):
+    try:
+        parsed = json.loads(raw) if raw else []
+    except ValueError:
+        parsed = []
+    anchors = tuple(a for a in parsed if isinstance(a, str) and POST_ID_RE.fullmatch(a))
+    if not anchors:
+        return (fallback_id,)
+    if fallback_id and fallback_id not in anchors:
+        return (fallback_id, *anchors)
+    return anchors
 
 
 def get_coverage_state(db):
@@ -294,12 +311,8 @@ def get_coverage_state(db):
     if not row:
         return None
     latest_top, captured_at, raw_anchors = row
-    try:
-        parsed = json.loads(raw_anchors) if raw_anchors else []
-    except ValueError:
-        parsed = []
-    anchors = tuple(a for a in parsed if isinstance(a, str) and POST_ID_RE.fullmatch(a))
-    if not anchors or anchors[0] != latest_top:
+    anchors = _parse_anchor_list(raw_anchors, latest_top)
+    if anchors[0] != latest_top:
         anchors = (latest_top, *(a for a in anchors if a != latest_top))
     return latest_top, captured_at, anchors
 
@@ -326,21 +339,14 @@ def list_open_gaps(db):
 
 
 def _find_overlap_index(post_positions, anchor_ids):
-    """Return the confirming post index if anchor_ids overlap posts in order, else None.
-
-    When two or more anchors are stored, require at least two anchors to appear in
-    their recorded relative order and return the second anchor's position so internal
-    gaps above that confirmed overlap remain visible even if a top post was re-saved.
-    """
+    """Return the confirming post index if at least two anchor_ids appear in recorded order, else None."""
+    if len(anchor_ids) < 2:
+        return None
     matched = [
         (anchor_idx, post_positions[aid])
         for anchor_idx, aid in enumerate(anchor_ids)
         if aid in post_positions
     ]
-    if not matched:
-        return None
-    if len(anchor_ids) == 1:
-        return matched[0][1]
     best = None
     for i, (ai1, pos1) in enumerate(matched):
         for ai2, pos2 in matched[i + 1:]:
@@ -348,6 +354,26 @@ def _find_overlap_index(post_positions, anchor_ids):
                 if best is None or pos2 < best:
                     best = pos2
     return best
+
+
+def _gap_closed_by_run(run, newer_id, older_id, older_anchors):
+    """Return True if a contiguous run bridges newer_id to older_id (or two surviving ordered anchors)."""
+    positions = {pid: idx for idx, pid in enumerate(run)}
+    if newer_id not in positions:
+        return False
+    newer_pos = positions[newer_id]
+    if len(older_anchors) >= 2:
+        matched = [
+            (anchor_idx, positions[aid])
+            for anchor_idx, aid in enumerate(older_anchors)
+            if aid in positions and positions[aid] > newer_pos
+        ]
+        for i, (ai1, pos1) in enumerate(matched):
+            for ai2, pos2 in matched[i + 1:]:
+                if ai1 < ai2 and pos1 < pos2:
+                    return True
+        return False
+    return older_id in positions and newer_pos < positions[older_id]
 
 
 @dataclass(frozen=True)
@@ -370,26 +396,29 @@ def record_capture_coverage(db, capture):
     previous_anchors = prior_state[2] if prior_state else ()
     historical = bool(previous_captured_at and capture.captured_at < previous_captured_at)
 
-    existing_rows = list_open_gaps(db)
+    existing_rows = db.execute(
+        "SELECT newer_post_id, older_post_id, opened_at, source_capture, reason, older_anchors "
+        "FROM coverage_gaps ORDER BY opened_at, newer_post_id, older_post_id"
+    ).fetchall()
     closed_gaps = []
     surviving = {}
 
     post_ids = {post["post_id"] for post in capture.posts}
     post_positions = {post["post_id"]: idx for idx, post in enumerate(capture.posts)}
 
-    # Close existing gaps only on direct contiguous-run evidence from a clean capture.
-    for newer_id, older_id, opened_at, source_capture, reason in existing_rows:
+    # Close existing gaps only on direct contiguous-run evidence from a clean capture at least as recent as opened_at.
+    for newer_id, older_id, opened_at, source_capture, reason, raw_older_anchors in existing_rows:
+        older_anchors = _parse_anchor_list(raw_older_anchors, older_id)
         resolved = False
-        if capture.unidentified_count == 0:
+        if capture.unidentified_count == 0 and capture.captured_at >= opened_at:
             for run in capture.contiguous_runs:
-                positions = {pid: idx for idx, pid in enumerate(run)}
-                if newer_id in positions and older_id in positions and positions[newer_id] < positions[older_id]:
+                if _gap_closed_by_run(run, newer_id, older_id, older_anchors):
                     resolved = True
                     break
         if resolved:
             closed_gaps.append((newer_id, older_id))
         else:
-            surviving[(newer_id, older_id)] = (opened_at, source_capture, reason)
+            surviving[(newer_id, older_id)] = (opened_at, source_capture, reason, older_anchors)
 
     opened_gaps = []
     source_name = capture.path.name
@@ -397,14 +426,12 @@ def record_capture_coverage(db, capture):
     if capture.starts_at_top and not historical and previous_anchors:
         overlap_index = _find_overlap_index(post_positions, previous_anchors)
 
-    # Historical captures can close existing gaps above, but do not reopen covered intervals.
+    # Record all internal gaps on non-historical captures (matching top anchors does not prove older history was covered).
     if not historical:
         for gap_newer, gap_older in capture.internal_gaps:
-            if overlap_index is not None and post_positions[gap_newer] >= overlap_index:
-                continue
             if (gap_newer, gap_older) not in surviving:
                 reason = f"internal feed gap between {gap_newer} and {gap_older}"
-                surviving[(gap_newer, gap_older)] = (capture.captured_at, source_name, reason)
+                surviving[(gap_newer, gap_older)] = (capture.captured_at, source_name, reason, (gap_older,))
                 opened_gaps.append((gap_newer, gap_older, reason))
 
     advanced_top = False
@@ -414,27 +441,41 @@ def record_capture_coverage(db, capture):
     if capture.starts_at_top and not historical and capture.unidentified_count == 0:
         if previous_anchors and overlap_index is None:
             bottom_id = capture.posts[-1]["post_id"]
-            # Prefer the first prior anchor absent from this capture (or any prior anchor distinct from bottom_id).
             target_anchor = next(
                 (aid for aid in previous_anchors if aid not in post_ids),
                 next((aid for aid in previous_anchors if aid != bottom_id), None),
             )
-            if target_anchor and (bottom_id, target_anchor) not in surviving:
-                reason = f"capture did not confirm overlap with prior anchor {target_anchor}"
-                surviving[(bottom_id, target_anchor)] = (capture.captured_at, source_name, reason)
-                opened_gaps.append((bottom_id, target_anchor, reason))
-        new_top = capture.posts[0]["post_id"]
-        new_anchors = list(capture.contiguous_runs[0][:ANCHOR_WINDOW_SIZE])
-        advanced_top = True
+            if target_anchor:
+                if (bottom_id, target_anchor) not in surviving:
+                    reason = f"capture did not confirm overlap with prior anchor {target_anchor}"
+                    surviving[(bottom_id, target_anchor)] = (
+                        capture.captured_at,
+                        source_name,
+                        reason,
+                        tuple(previous_anchors),
+                    )
+                    opened_gaps.append((bottom_id, target_anchor, reason))
+                new_top = capture.posts[0]["post_id"]
+                new_anchors = [post["post_id"] for post in capture.posts[:ANCHOR_WINDOW_SIZE]]
+                advanced_top = True
+            elif len(capture.posts) >= 2 and bottom_id == previous_anchors[0]:
+                # Singleton baseline upgraded by a multi-post capture ending at that anchor.
+                new_top = capture.posts[0]["post_id"]
+                new_anchors = [post["post_id"] for post in capture.posts[:ANCHOR_WINDOW_SIZE]]
+                advanced_top = True
+        else:
+            new_top = capture.posts[0]["post_id"]
+            new_anchors = [post["post_id"] for post in capture.posts[:ANCHOR_WINDOW_SIZE]]
+            advanced_top = True
 
     with db:
         db.execute("DELETE FROM coverage_gaps")
         db.executemany(
-            "INSERT INTO coverage_gaps (newer_post_id, older_post_id, opened_at, source_capture, reason) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO coverage_gaps (newer_post_id, older_post_id, opened_at, source_capture, reason, older_anchors) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             [
-                (n_id, o_id, opened_at, src, rsn)
-                for (n_id, o_id), (opened_at, src, rsn) in sorted(surviving.items())
+                (n_id, o_id, opened_at, src, rsn, json.dumps(list(anchors)))
+                for (n_id, o_id), (opened_at, src, rsn, anchors) in sorted(surviving.items())
             ],
         )
         if advanced_top:
