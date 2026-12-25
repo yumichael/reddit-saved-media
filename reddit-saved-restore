@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Restore Reddit Saved Media state from a verified backup ZIP or rebuild archive.sqlite3 from media filenames."""
+
+import argparse
+from contextlib import ExitStack, closing
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import zipfile
+
+import reddit_saved_backup as backup
+from reddit_saved_capture import (
+    CaptureError,
+    MAX_GALLERY_SIZE,
+    POST_ID_RE,
+    create_coverage_tables,
+    load_capture,
+    record_capture_coverage,
+)
+from reddit_saved_config import (
+    DEFAULT_INBOX,
+    DEFAULT_MAPPING,
+    DEFAULT_QUEUE,
+    DEFAULT_STATE,
+    configured_paths,
+)
+from reddit_saved_fs import atomic_write
+import reddit_saved_metadata as metadata
+
+
+LABEL = "local.reddit-saved-media"
+LAUNCHCTL = "/bin/launchctl"
+PENDING = 75
+ALLOWED_FIXED_BACKUP_FILES = frozenset({
+    "archive.sqlite3",
+    "paths.json",
+    "picture-only-posts.txt",
+    "organize.toml",
+})
+CREATION_DATES_RE = re.compile(r"^queue-creation-dates-before-[A-Za-z0-9_.:-]+\.json$", re.ASCII)
+POST_ID_FIELD_RE = re.compile(r"^id-([a-z0-9]+)$", re.ASCII)
+ITEM_FIELD_RE = re.compile(r"^item-(\d+)of(\d+|unknown)$", re.ASCII)
+IMAGE_MEDIA_RE = re.compile(r"^(image|gif)-(unknown|(\d+)x(\d+))$", re.ASCII)
+VIDEO_MEDIA_RE = re.compile(
+    r"^video-(unknown|(\d+)x(\d+))-(durationunknown|(\d+)ms)-audio(0|1|unknown)$",
+    re.ASCII,
+)
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+
+
+def _path_exists_strict(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _is_allowed_backup_member(name):
+    if not isinstance(name, str) or Path(name).name != name or name.startswith("."):
+        return False
+    return name in ALLOWED_FIXED_BACKUP_FILES or bool(CREATION_DATES_RE.fullmatch(name))
+
+
+def _is_zip_symlink(info):
+    return ((info.external_attr >> 16) & 0o170000) == 0o120000
+
+
+def _launchagent_loaded(service):
+    if sys.platform != "darwin":
+        return False
+    result = subprocess.run([LAUNCHCTL, "print", service], capture_output=True, text=True, timeout=10)
+    return result.returncode == 0
+
+
+def _bootstrap_agent(domain, plist, retries=5, initial_delay=0.2):
+    delay = initial_delay
+    for attempt in range(retries):
+        result = subprocess.run([LAUNCHCTL, "bootstrap", domain, plist], capture_output=True, text=True)
+        if result.returncode == 0:
+            return
+        if attempt == retries - 1:
+            if result.stdout:
+                sys.stdout.write(result.stdout)
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            raise subprocess.CalledProcessError(
+                result.returncode, [LAUNCHCTL, "bootstrap", domain, plist], result.stdout, result.stderr
+            )
+        time.sleep(delay)
+        delay *= 2
+
+
+def _stage_and_replace_file(source, destination, mode=0o600):
+    """Copy source to a temp file beside destination, fsync, and replace atomically."""
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}-", delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            with source.open("rb") as input_file:
+                shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fsync(output.fileno())
+            os.chmod(temporary, mode)
+            output.close()
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _clear_sqlite_sidecars(archive_path):
+    for suffix in ("-journal", "-wal", "-shm"):
+        Path(f"{archive_path}{suffix}").unlink(missing_ok=True)
+
+
+def _verify_sqlite_archive(path):
+    """Verify an extracted or rebuilt archive.sqlite3 with quick_check and return summary counts."""
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise sqlite3.DatabaseError(f"Archive failed SQLite quick_check: {path}")
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "media" not in tables:
+            raise sqlite3.DatabaseError(f"Archive is missing required 'media' table: {path}")
+        published = db.execute("SELECT COUNT(*) FROM media WHERE pending = 0").fetchone()[0]
+        pending = db.execute("SELECT COUNT(*) FROM media WHERE pending != 0").fetchone()[0]
+        failures = db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] if "failures" in tables else 0
+        gaps = db.execute("SELECT COUNT(*) FROM coverage_gaps").fetchone()[0] if "coverage_gaps" in tables else 0
+        top = None
+        if "coverage_state" in tables:
+            row = db.execute("SELECT latest_top_post_id FROM coverage_state WHERE id = 1").fetchone()
+            if row:
+                top = row[0]
+    return {
+        "published_media": published,
+        "pending_media": pending,
+        "failures": failures,
+        "open_gaps": gaps,
+        "latest_top_post_id": top,
+    }
+
+
+def _acquire_exclusive_locks(state):
+    """Acquire schedule.lock and run.lock non-blocking; return ExitStack or None if busy."""
+    state.mkdir(parents=True, exist_ok=True)
+    stack = ExitStack()
+    try:
+        for lock_name in ("schedule.lock", "run.lock"):
+            lock = stack.enter_context((state / lock_name).open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                stack.close()
+                print("A downloader or organizer run is active. Retry after it exits.", file=sys.stderr)
+                return None
+    except BaseException:
+        stack.close()
+        raise
+    return stack
+
+
+def _resolve_backup_zip(args, state):
+    if args.backup_zip is not None:
+        return args.backup_zip.expanduser().absolute()
+    inbox = args.inbox.expanduser().absolute() if args.inbox is not None else None
+    if inbox is None:
+        try:
+            inbox = configured_paths(state)["inbox"].expanduser().absolute()
+        except ValueError:
+            inbox = DEFAULT_INBOX.expanduser().absolute()
+    filename = backup.PREVIOUS if args.previous else backup.LATEST
+    return inbox.parent / "Backup" / filename
+
+
+def _resolve_mapping_path(args, state, backup_zip=None):
+    if args.mapping is not None:
+        return args.mapping.expanduser().absolute()
+    if args.inbox is not None:
+        return args.inbox.expanduser().absolute().parent / DEFAULT_MAPPING.name
+    try:
+        return configured_paths(state)["mapping"].expanduser().absolute()
+    except ValueError:
+        if backup_zip is not None and backup_zip.parent.name == "Backup":
+            return backup_zip.parent.parent / DEFAULT_MAPPING.name
+        return DEFAULT_MAPPING.expanduser().absolute()
+
+
+def _extract_and_verify_backup(zip_path, staging_dir):
+    """Verify backup manifest, member names, SHA-256 digests, and SQLite integrity into staging_dir."""
+    manifest = backup.read_manifest(zip_path)
+    if manifest is None:
+        raise ValueError(f"Backup ZIP is missing, unreadable, or failed SHA-256 manifest verification: {zip_path}")
+    files = manifest["files"]
+    if "archive.sqlite3" not in files:
+        raise ValueError(f"Backup manifest does not include archive.sqlite3: {zip_path}")
+    for name in files:
+        if not _is_allowed_backup_member(name):
+            raise ValueError(f"Backup contains disallowed member name: {name!r}")
+
+    with zipfile.ZipFile(zip_path) as archive:
+        for name, expected_digest in files.items():
+            info = archive.getinfo(name)
+            if _is_zip_symlink(info) or info.is_dir():
+                raise ValueError(f"Backup member is not a regular file: {name!r}")
+            target = staging_dir / name
+            with archive.open(info) as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if backup.sha256(target) != expected_digest:
+                raise ValueError(f"Extracted file failed SHA-256 check: {name}")
+
+    if "organize.toml" in files:
+        try:
+            tomllib.loads((staging_dir / "organize.toml").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Backup organize.toml is invalid TOML: {error}") from error
+    if "paths.json" in files:
+        try:
+            raw_paths = json.loads((staging_dir / "paths.json").read_text(encoding="utf-8"))
+            if not isinstance(raw_paths, dict):
+                raise ValueError("expected a JSON object")
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Backup paths.json is invalid JSON: {error}") from error
+
+    archive_summary = _verify_sqlite_archive(staging_dir / "archive.sqlite3")
+    return manifest, archive_summary
+
+
+def _run_with_launchagent_stopped(launchagents, manage_launchagent, callback):
+    """Stop the LaunchAgent if loaded, run callback(), and restart it in finally."""
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{LABEL}"
+    plist = launchagents / f"{LABEL}.plist"
+    was_loaded = False
+    if manage_launchagent and sys.platform == "darwin":
+        was_loaded = _launchagent_loaded(service)
+        if was_loaded:
+            subprocess.run([LAUNCHCTL, "bootout", service], check=True)
+            print(f"Stopped LaunchAgent: {service}")
+
+    callback_rc = 1
+    try:
+        callback_rc = callback()
+    finally:
+        if was_loaded:
+            if plist.is_file():
+                try:
+                    _bootstrap_agent(domain, plist)
+                    print(f"Restarted LaunchAgent: {service}")
+                except (OSError, subprocess.CalledProcessError) as error:
+                    print(f"ERROR: Could not restart LaunchAgent {service}: {error}", file=sys.stderr)
+                    if callback_rc == 0:
+                        callback_rc = 1
+            else:
+                print(
+                    f"WARNING: LaunchAgent {service} was stopped, but plist is missing ({plist}); "
+                    f"run ./install to reload it.",
+                    file=sys.stderr,
+                )
+    return callback_rc
+
+
+def _cmd_restore_backup(args):
+    state = args.state.expanduser().absolute()
+    zip_path = _resolve_backup_zip(args, state)
+    mapping = _resolve_mapping_path(args, state, backup_zip=zip_path)
+    launchagents = args.launchagents.expanduser().absolute()
+
+    with tempfile.TemporaryDirectory(prefix="reddit-restore-stage-") as tmp:
+        staging = Path(tmp)
+        manifest, summary = _extract_and_verify_backup(zip_path, staging)
+
+        plan = []
+        for name in sorted(manifest["files"]):
+            if name == "organize.toml":
+                if args.skip_mapping:
+                    continue
+                plan.append((name, staging / name, mapping))
+            else:
+                plan.append((name, staging / name, state / name))
+
+        existing = [dest for _, _, dest in plan if _path_exists_strict(dest)]
+        print(f"Verified backup: {zip_path}")
+        print(f"  Created at:    {manifest.get('created_at', 'unknown')}")
+        print(
+            f"  Archive:       {summary['published_media']} published, {summary['pending_media']} pending, "
+            f"{summary['failures']} failure(s), {summary['open_gaps']} open gap(s), "
+            f"top post: {summary['latest_top_post_id'] or 'unset'}"
+        )
+        print(f"  Files ({len(plan)}):")
+        for name, _, dest in plan:
+            note = " [overwrite]" if _path_exists_strict(dest) else " [new]"
+            print(f"    - {name} -> {dest}{note}")
+
+        if args.dry_run:
+            if existing and not args.force:
+                print(f"Dry run note: {len(existing)} existing target file(s) would require --force to overwrite.")
+            print("Dry run complete; no files or LaunchAgent state were modified.")
+            return 0
+
+        if existing and not args.force:
+            joined = ", ".join(str(p) for p in existing)
+            print(f"Refusing to overwrite existing file(s) without --force: {joined}", file=sys.stderr)
+            return 1
+
+        for name, _, dest in plan:
+            if name == "organize.toml" and not dest.parent.is_dir():
+                print(f"Organizer mapping parent folder is unavailable: {dest.parent}", file=sys.stderr)
+                return 1
+
+        def _apply_restore():
+            locks = _acquire_exclusive_locks(state)
+            if locks is None:
+                return PENDING
+            with locks:
+                for name, src, dest in plan:
+                    if name == "archive.sqlite3":
+                        _clear_sqlite_sidecars(dest)
+                        _stage_and_replace_file(src, dest, mode=0o600)
+                        _clear_sqlite_sidecars(dest)
+                    elif name == "organize.toml":
+                        _stage_and_replace_file(src, dest, mode=0o600)
+                    else:
+                        atomic_write(dest, src.read_bytes(), 0o600)
+
+                with closing(sqlite3.connect(state / "archive.sqlite3")) as db:
+                    metadata.create_tables(db)
+                    metadata.export_index(db, state)
+            print(f"Restored {len(plan)} file(s) from {zip_path.name} and refreshed media-metadata.jsonl.")
+            return 0
+
+        return _run_with_launchagent_stopped(launchagents, not args.no_launchagent, _apply_restore)
+
+
+def _parse_iso_date(text):
+    if not DATE_RE.fullmatch(text):
+        return None
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return f"{text}T00:00:00+00:00"
+
+
+def parse_media_filename(name):
+    """Parse a Reddit Saved Media queue/organized filename into structured metadata, or return None."""
+    parts = name.split(" ", 7)
+    if len(parts) != 8:
+        return None
+    sub_field, author_field, posted_field, id_field, pos_field, dl_field, media_field, title_and_ext = parts
+
+    if not sub_field.startswith("r_") or len(sub_field) < 3:
+        return None
+    subreddit = sub_field[2:]
+
+    if not author_field.startswith("u_") or len(author_field) < 3:
+        return None
+    raw_author = author_field[2:]
+    author = "" if raw_author == "[unknown]" else raw_author
+
+    if posted_field == "posted-unknown":
+        posted_at = None
+    elif posted_field.startswith("posted-"):
+        posted_at = _parse_iso_date(posted_field[len("posted-"):])
+        if posted_at is None:
+            return None
+    else:
+        return None
+
+    id_match = POST_ID_FIELD_RE.fullmatch(id_field)
+    if not id_match or not POST_ID_RE.fullmatch(id_match[1]):
+        return None
+    post_id = id_match[1]
+
+    if pos_field == "single":
+        item = 0
+        gallery_size = None
+    elif pos_match := ITEM_FIELD_RE.fullmatch(pos_field):
+        item = int(pos_match[1])
+        if item < 1:
+            return None
+        if pos_match[2] == "unknown":
+            gallery_size = None
+        else:
+            gallery_size = int(pos_match[2])
+            if gallery_size < item or gallery_size > MAX_GALLERY_SIZE:
+                return None
+    else:
+        return None
+
+    if not dl_field.startswith("downloaded-"):
+        return None
+    downloaded_at = _parse_iso_date(dl_field[len("downloaded-"):])
+    if downloaded_at is None:
+        return None
+
+    technical = {}
+    if img_match := IMAGE_MEDIA_RE.fullmatch(media_field):
+        technical["media_type"] = img_match[1]
+        if img_match[3] is not None and img_match[4] is not None:
+            width, height = int(img_match[3]), int(img_match[4])
+            if width <= 0 or height <= 0:
+                return None
+            technical["width"] = width
+            technical["height"] = height
+    elif vid_match := VIDEO_MEDIA_RE.fullmatch(media_field):
+        technical["media_type"] = "video"
+        if vid_match[2] is not None and vid_match[3] is not None:
+            width, height = int(vid_match[2]), int(vid_match[3])
+            if width <= 0 or height <= 0:
+                return None
+            technical["width"] = width
+            technical["height"] = height
+        if vid_match[5] is not None:
+            technical["duration_ms"] = int(vid_match[5])
+        if vid_match[6] in {"0", "1"}:
+            technical["has_audio"] = vid_match[6] == "1"
+    else:
+        return None
+
+    suffix = Path(title_and_ext).suffix
+    if not suffix or len(title_and_ext) <= len(suffix):
+        return None
+    title = title_and_ext[:-len(suffix)]
+
+    return {
+        "post_id": post_id,
+        "item": item,
+        "gallery_size": gallery_size,
+        "subreddit": subreddit,
+        "author": author or None,
+        "title": title,
+        "permalink": f"https://www.reddit.com/comments/{post_id}/",
+        "posted_at": posted_at,
+        "captured_at": None,
+        "downloaded_at": downloaded_at,
+        "source_urls": [],
+        "post_type": "gallery" if item > 0 else technical["media_type"],
+        "rebuilt_from_filename": True,
+        **technical,
+    }
+
+
+def _collect_rebuild_scan_dirs(args, state):
+    queue = args.queue.expanduser().absolute() if args.queue is not None else None
+    mapping = args.mapping.expanduser().absolute() if args.mapping is not None else None
+    if queue is None or mapping is None:
+        try:
+            saved = configured_paths(state)
+        except ValueError:
+            saved = {"queue": DEFAULT_QUEUE, "mapping": DEFAULT_MAPPING}
+        if queue is None:
+            queue = saved["queue"].expanduser().absolute()
+        if mapping is None:
+            mapping = saved["mapping"].expanduser().absolute()
+
+    if args.scan_dirs:
+        scan_dirs = [path.expanduser().absolute() for path in args.scan_dirs]
+        missing = [path for path in scan_dirs if not path.is_dir()]
+        if missing:
+            raise OSError("Scan directory does not exist: " + ", ".join(str(p) for p in missing))
+    else:
+        scan_dirs = []
+        if queue.is_dir():
+            scan_dirs.append(queue)
+        if mapping.is_file():
+            try:
+                parsed = tomllib.loads(mapping.read_text(encoding="utf-8"))
+                root_raw = parsed.get("root", "")
+                if isinstance(root_raw, str) and root_raw.strip():
+                    root_dir = Path(root_raw).expanduser().absolute()
+                    if root_dir.is_dir():
+                        scan_dirs.append(root_dir)
+            except (OSError, ValueError):
+                pass
+        if not scan_dirs:
+            raise OSError(
+                "No existing media queue or organized root folder found; pass one or more scan directories explicitly."
+            )
+
+    deduped = []
+    seen = set()
+    for folder in scan_dirs:
+        resolved = folder.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            deduped.append(folder)
+    return deduped, queue
+
+
+def _is_within(path, parent):
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _collect_capture_files(raw_paths):
+    captures = []
+    for raw in raw_paths:
+        path = raw.expanduser().absolute()
+        if path.is_dir():
+            captures.extend(sorted(path.glob("reddit-saved-*.json")))
+            processed = path / "Processed"
+            if processed.is_dir():
+                captures.extend(sorted(processed.glob("reddit-saved-*.json")))
+        elif path.is_file():
+            captures.append(path)
+        else:
+            raise OSError(f"Capture path does not exist: {path}")
+    deduped = []
+    seen = set()
+    for cap in sorted(captures, key=lambda p: p.name):
+        key = cap.resolve()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cap)
+    return deduped
+
+
+def _scan_media_files(scan_dirs, queue):
+    """Walk scan_dirs (without following symlinks) and parse matching media filenames."""
+    records = {}
+    duplicates = []
+    skipped = 0
+    queue_resolved = queue.resolve() if queue.exists() else None
+
+    for root_dir in scan_dirs:
+        for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            current_path = Path(current_root)
+            for filename in sorted(filenames):
+                if filename.startswith("."):
+                    continue
+                file_path = current_path / filename
+                if file_path.is_symlink():
+                    skipped += 1
+                    continue
+                details = parse_media_filename(filename)
+                if details is None:
+                    skipped += 1
+                    continue
+                try:
+                    stat = file_path.stat()
+                except OSError:
+                    skipped += 1
+                    continue
+                details["byte_count"] = stat.st_size
+                in_queue = queue_resolved is not None and _is_within(file_path, queue_resolved)
+                mtime_iso = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+                entry = {
+                    "filename": filename,
+                    "path": file_path,
+                    "details": details,
+                    "organized": not in_queue,
+                    "organized_at": None if in_queue else mtime_iso,
+                }
+                key = (details["post_id"], details["item"])
+                if key in records:
+                    existing = records[key]
+                    # Prefer an organized copy over a queue copy if both exist.
+                    if not existing["organized"] and entry["organized"]:
+                        duplicates.append((key, existing["path"], entry["path"]))
+                        records[key] = entry
+                    else:
+                        duplicates.append((key, entry["path"], existing["path"]))
+                else:
+                    records[key] = entry
+    return records, duplicates, skipped
+
+
+def _build_rebuilt_archive(db_path, records, loaded_captures):
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute(
+            "CREATE TABLE media "
+            "(post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, "
+            "PRIMARY KEY (post_id, item))"
+        )
+        db.execute(
+            "CREATE TABLE failures "
+            "(post_id TEXT, item INTEGER, attempts INTEGER NOT NULL, PRIMARY KEY (post_id, item))"
+        )
+        db.execute("CREATE TABLE unresolved_posts (post_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+        db.execute("CREATE TABLE resolved_sources (post_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
+        create_coverage_tables(db)
+        metadata.create_tables(db)
+
+        with db:
+            for (post_id, item), entry in sorted(records.items()):
+                details = entry["details"]
+                db.execute("INSERT INTO media VALUES (?, ?, ?, 0)", (post_id, item, entry["filename"]))
+                metadata.write_metadata(db, details)
+                if details["author"] or details["posted_at"]:
+                    db.execute(
+                        """
+                        INSERT INTO post_metadata VALUES (?, ?, ?)
+                        ON CONFLICT(post_id) DO UPDATE SET
+                            author = COALESCE(NULLIF(excluded.author, ''), author),
+                            posted_at = COALESCE(NULLIF(excluded.posted_at, ''), posted_at)
+                        """,
+                        (post_id, details["author"] or "", details["posted_at"] or ""),
+                    )
+                if entry["organized"]:
+                    db.execute(
+                        "INSERT INTO organized_media VALUES (?, ?, ?, ?)",
+                        (post_id, item, str(entry["path"]), entry["organized_at"]),
+                    )
+
+        for capture in loaded_captures:
+            metadata.remember_posts(db, capture.posts)
+            record_capture_coverage(db, capture)
+
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise sqlite3.DatabaseError("Rebuilt archive failed SQLite quick_check.")
+    return len(loaded_captures)
+
+
+def _cmd_rebuild(args):
+    state = args.state.expanduser().absolute()
+    launchagents = args.launchagents.expanduser().absolute()
+    scan_dirs, queue = _collect_rebuild_scan_dirs(args, state)
+    capture_files = _collect_capture_files(args.captures) if args.captures else []
+
+    # Validate capture files upfront and sort chronologically by captured_at before mutating anything.
+    loaded_captures = [load_capture(cap_path) for cap_path in capture_files]
+    loaded_captures.sort(key=lambda cap: (cap.captured_at, cap.path.name))
+
+    records, duplicates, skipped = _scan_media_files(scan_dirs, queue)
+    unique_posts = {post_id for post_id, _ in records}
+    organized_count = sum(1 for entry in records.values() if entry["organized"])
+    target_archive = state / "archive.sqlite3"
+    archive_exists = _path_exists_strict(target_archive)
+
+    print("Rebuild scan summary:")
+    print(f"  Directories:   {', '.join(str(d) for d in scan_dirs)}")
+    print(f"  Media items:   {len(records)} ({len(unique_posts)} unique post(s), {organized_count} organized)")
+    print(f"  Duplicates:    {len(duplicates)}")
+    print(f"  Skipped files: {skipped}")
+    if capture_files:
+        print(f"  Captures:      {len(capture_files)} capture JSON file(s) for post metadata & coverage seeding")
+    for (post_id, item), ignored_path, kept_path in duplicates[:10]:
+        print(f"  WARNING: duplicate ({post_id}, item {item}): ignored {ignored_path}, kept {kept_path}")
+    if len(duplicates) > 10:
+        print(f"  WARNING: ... and {len(duplicates) - 10} more duplicate(s)")
+
+    if not records:
+        print("No Reddit Saved Media files matched in the scanned directories; aborting rebuild.", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        if archive_exists and not args.force:
+            print(f"Dry run note: existing archive at {target_archive} would require --force to overwrite.")
+        print("Dry run complete; no files or LaunchAgent state were modified.")
+        return 0
+
+    if archive_exists and not args.force:
+        print(f"Refusing to overwrite existing archive without --force: {target_archive}", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="reddit-rebuild-stage-") as tmp:
+        staged_db = Path(tmp) / "archive.sqlite3"
+        seeded_count = _build_rebuilt_archive(staged_db, records, loaded_captures)
+
+        def _apply_rebuild():
+            locks = _acquire_exclusive_locks(state)
+            if locks is None:
+                return PENDING
+            with locks:
+                _clear_sqlite_sidecars(target_archive)
+                _stage_and_replace_file(staged_db, target_archive, mode=0o600)
+                _clear_sqlite_sidecars(target_archive)
+                with closing(sqlite3.connect(target_archive)) as db:
+                    metadata.export_index(db, state)
+            extra = f" and seeded from {seeded_count} capture(s)" if seeded_count else ""
+            print(f"Rebuilt {target_archive} with {len(records)} media item(s){extra} and refreshed media-metadata.jsonl.")
+            return 0
+
+        return _run_with_launchagent_stopped(launchagents, not args.no_launchagent, _apply_rebuild)
+
+
+def _build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--state", type=Path, default=DEFAULT_STATE, help="local state directory")
+    common.add_argument("--inbox", type=Path, help="capture inbox folder (used to locate default Backup folder)")
+    common.add_argument("--queue", type=Path, help="media queue folder")
+    common.add_argument("--mapping", type=Path, help="personal organize.toml path")
+    common.add_argument("--dry-run", action="store_true", help="verify and preview without modifying state or LaunchAgent")
+    common.add_argument("--force", action="store_true", help="overwrite existing target files")
+    common.add_argument("--no-launchagent", action="store_true", help="do not stop or restart the macOS LaunchAgent")
+    common.add_argument(
+        "--launchagents",
+        type=Path,
+        default=Path.home() / "Library/LaunchAgents",
+        help=argparse.SUPPRESS,
+    )
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_backup = subparsers.add_parser(
+        "backup",
+        parents=[common],
+        help="verify a backup ZIP (SHA-256 + SQLite quick_check) and restore state files",
+    )
+    p_backup.add_argument(
+        "backup_zip",
+        type=Path,
+        nargs="?",
+        help="path to backup ZIP; defaults to Backup/reddit-saved-media-latest.zip",
+    )
+    p_backup.add_argument(
+        "--previous",
+        action="store_true",
+        help="use Backup/reddit-saved-media-previous.zip when no explicit ZIP path is given",
+    )
+    p_backup.add_argument(
+        "--skip-mapping",
+        action="store_true",
+        help="do not restore organize.toml from the backup",
+    )
+
+    p_rebuild = subparsers.add_parser(
+        "rebuild",
+        parents=[common],
+        help="rebuild archive.sqlite3 from downloaded media filenames in queue/organized folders",
+    )
+    p_rebuild.add_argument(
+        "scan_dirs",
+        type=Path,
+        nargs="*",
+        help="directories to scan recursively; defaults to Media Queue plus organize.toml root",
+    )
+    p_rebuild.add_argument(
+        "--captures",
+        type=Path,
+        action="append",
+        default=[],
+        help="capture JSON file or directory (repeatable) to seed exact post metadata and coverage_state",
+    )
+
+    return parser
+
+
+def main():
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.command == "backup" and args.previous and args.backup_zip is not None:
+        parser.error("--previous cannot be combined with an explicit backup_zip path")
+    os.umask(0o077)
+    try:
+        if args.command == "backup":
+            return _cmd_restore_backup(args)
+        if args.command == "rebuild":
+            return _cmd_rebuild(args)
+    except (OSError, ValueError, CaptureError, sqlite3.Error, subprocess.CalledProcessError) as error:
+        print(f"Restore error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

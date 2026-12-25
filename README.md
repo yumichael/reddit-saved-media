@@ -121,8 +121,17 @@ Keep capture JSON files, media, the personal organizer mapping, the SQLite archi
 
 After a successful scheduled run (including a completed partial batch), the scheduler backs up the local SQLite archive, `paths.json`, organizer mapping, per-post picture-only options, and any saved original queue creation-date records. It creates a consistent SQLite snapshot locally, verifies the ZIP, and publishes it to `~/gdrive/Reddit Saved Media/Backup/reddit-saved-media-latest.zip` (the capture inbox's parent `Backup` folder for custom paths). It validates a staged copy of the previous ZIP before rotating it to `reddit-saved-media-previous.zip` when the state changes. Idle successful runs also check for changes, and unchanged backups are left alone.
 
-To restore on another Mac, stop the scheduled job and extract the ZIP into a temporary local folder. Restore `archive.sqlite3`, `paths.json`, `picture-only-posts.txt` if present, and any queue creation-date records into the User Library state directory. Restore `organize.toml` to the personal mapping location if needed. Keep the processed captures and media queue in Google Drive. The ZIP contains a manifest of the backup contents and their SHA-256 digests.
+To restore local state on this or another Mac, use `./reddit-saved-restore backup`. It verifies the backup ZIP's SHA-256 manifest, member names, `organize.toml`/`paths.json` syntax, and SQLite `quick_check` before touching live files, stops and restarts the LaunchAgent when loaded, acquires `schedule.lock` and `run.lock`, restores all backed-up files atomically, and refreshes `media-metadata.jsonl`. Pass `--dry-run` to inspect a backup first, `--previous` to target `reddit-saved-media-previous.zip`, `--skip-mapping` to keep your current `organize.toml`, and `--force` when overwriting existing local files. Keep the processed captures and media queue in Google Drive.
 
 ```sh
-launchctl bootout "gui/$(id -u)/local.reddit-saved-media"
+./reddit-saved-restore backup --dry-run
+./reddit-saved-restore backup --force
+./reddit-saved-restore backup --previous --force --skip-mapping
+```
+
+If both the local archive and ZIP backups are ever lost, `./reddit-saved-restore rebuild` reconstructs a deduplication-safe `archive.sqlite3` by scanning `Media Queue` and the `organize.toml` root (or explicit scan directories) for Reddit Saved Media filenames. Pass `--captures` (a capture JSON file or folder such as `Captures/Processed`) to also seed exact post timestamps and `coverage_state`.
+
+```sh
+./reddit-saved-restore rebuild --dry-run --captures ~/gdrive/Reddit\ Saved\ Media/Captures/Processed
+./reddit-saved-restore rebuild --force --captures ~/gdrive/Reddit\ Saved\ Media/Captures/Processed
 ```
