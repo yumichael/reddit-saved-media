@@ -25,12 +25,41 @@ SCRIPTS = (
 LAUNCHCTL = "/bin/launchctl"
 
 
+def python_dir():
+    exe = Path(sys.executable)
+    in_venv = sys.prefix != sys.base_prefix
+    which_python = shutil.which("python3")
+    if which_python:
+        which_path = Path(which_python)
+        if in_venv:
+            if which_path.absolute().parent == exe.absolute().parent:
+                return str(which_path.absolute().parent), True
+        elif not (which_path.parent.parent / "pyvenv.cfg").is_file() and which_path.resolve() == exe.resolve():
+            return str(which_path.absolute().parent), True
+    return str(exe.absolute().parent), False
+
+
+def _path_order():
+    entries = {}
+    for index, entry in enumerate(os.environ.get("PATH", "").split(os.pathsep)):
+        directory = str(Path(entry or ".").absolute())
+        entries.setdefault(directory, index)
+    return entries
+
+
 def tool_path():
     tools = {name: shutil.which(name) for name in ("gallery-dl", "yt-dlp", "ffmpeg")}
     missing = [name for name, path in tools.items() if not path]
     if missing:
         raise OSError(f"Install these tools and make them available on PATH: {', '.join(missing)}")
-    directories = [str(Path(sys.executable).parent), *[str(Path(path).parent) for path in tools.values()]]
+    py_dir, py_from_path = python_dir()
+    tool_dirs = [str(Path(path).absolute().parent) for path in tools.values()]
+    path_order = _path_order()
+    ordered_from_path = sorted(
+        dict.fromkeys([*([py_dir] if py_from_path else []), *tool_dirs]),
+        key=lambda directory: path_order.get(directory, len(path_order)),
+    )
+    directories = ([py_dir] if not py_from_path else []) + ordered_from_path
     directories += ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     return os.pathsep.join(dict.fromkeys(directories))
 

@@ -19,7 +19,7 @@ def test_post_reference_formats():
     assert links_mod.post_reference("https://example.com/comments/abc123/") == (None, None)
 
 
-def test_media_plan_skips_promoted_and_extracts_sources(tmp_path):
+def test_media_plan_skips_promoted_and_extracts_sources(tmp_path, python_env):
     capture = tmp_path / "reddit-saved-2026-12-24T12-00-00-000Z.html"
     capture.write_text(
         make_capture_html([
@@ -40,7 +40,7 @@ def test_media_plan_skips_promoted_and_extracts_sources(tmp_path):
         encoding="utf-8",
     )
 
-    result = subprocess.run([LINKS_SCRIPT, "--media-plan", capture], capture_output=True, text=True, check=True)
+    result = subprocess.run([LINKS_SCRIPT, "--media-plan", capture], env=python_env, capture_output=True, text=True, check=True)
     posts = [json.loads(line) for line in result.stdout.splitlines()]
     assert [p["post_id"] for p in posts] == ["p1", "g1"]
     assert posts[0]["title"] == "First Post"
@@ -49,7 +49,7 @@ def test_media_plan_skips_promoted_and_extracts_sources(tmp_path):
     assert len(posts[1]["sources"]) == 2
 
 
-def test_cutoff_slicing_and_start_index_validation(tmp_path):
+def test_cutoff_slicing_and_start_index_validation(tmp_path, python_env):
     capture = tmp_path / "reddit-saved-2026-12-24T12-00-00-000Z.html"
     capture.write_text(
         make_capture_html([
@@ -62,25 +62,25 @@ def test_cutoff_slicing_and_start_index_validation(tmp_path):
 
     result = subprocess.run(
         [LINKS_SCRIPT, "--cutoff", "p3", "--media-plan", capture],
-        capture_output=True, text=True, check=True,
+        env=python_env, capture_output=True, text=True, check=True,
     )
     posts = [json.loads(line) for line in result.stdout.splitlines()]
     assert [p["post_id"] for p in posts] == ["p1", "p2"]
 
     # Missing cutoff errors out.
-    missing = subprocess.run([LINKS_SCRIPT, "--cutoff", "nope", "--media-plan", capture], capture_output=True, text=True)
+    missing = subprocess.run([LINKS_SCRIPT, "--cutoff", "nope", "--media-plan", capture], env=python_env, capture_output=True, text=True)
     assert missing.returncode != 0
     assert "cutoff post is absent" in missing.stderr
 
     # Capture starting below feed index 1 fails with --cutoff.
     mid = tmp_path / "mid.html"
     mid.write_text(make_capture_html([make_post_html("p2", feed_index=2), make_post_html("p3", feed_index=3)]), encoding="utf-8")
-    late = subprocess.run([LINKS_SCRIPT, "--cutoff", "p3", "--media-plan", mid], capture_output=True, text=True)
+    late = subprocess.run([LINKS_SCRIPT, "--cutoff", "p3", "--media-plan", mid], env=python_env, capture_output=True, text=True)
     assert late.returncode != 0
     assert "start from the top" in late.stderr
 
 
-def test_multi_file_stitching_and_filename_timestamp_fallback(tmp_path):
+def test_multi_file_stitching_and_filename_timestamp_fallback(tmp_path, python_env):
     newer = tmp_path / "reddit-saved-2026-12-24T13-00-00-500Z.html"
     older = tmp_path / "reddit-saved-2026-12-24T12-00-00-000Z.html"
     newer.write_text(
@@ -94,7 +94,7 @@ def test_multi_file_stitching_and_filename_timestamp_fallback(tmp_path):
 
     result = subprocess.run(
         [LINKS_SCRIPT, "--cutoff", "p3", "--media-plan", newer, older],
-        capture_output=True, text=True, check=True,
+        env=python_env, capture_output=True, text=True, check=True,
     )
     posts = [json.loads(line) for line in result.stdout.splitlines()]
     assert [p["post_id"] for p in posts] == ["p1", "p2"]

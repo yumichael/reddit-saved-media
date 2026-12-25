@@ -1,5 +1,7 @@
 """Tests for install LaunchAgent rendering and file installation."""
 
+import os
+from pathlib import Path
 import plistlib
 import subprocess
 import sys
@@ -9,6 +11,74 @@ from tests.helpers import REPO_ROOT, load_script
 
 INSTALL_SCRIPT = REPO_ROOT / "install"
 install_mod = load_script("install", "reddit_saved_install")
+
+
+def test_python_dir_prefers_matching_stable_path_entry(tmp_path, monkeypatch):
+    stable_bin = tmp_path / "stable_bin"
+    stable_bin.mkdir()
+    stable_python = stable_bin / "python3"
+    stable_python.symlink_to(Path(sys.executable).resolve())
+
+    # Outside a virtualenv, prefer the matching stable PATH directory.
+    monkeypatch.setattr(sys, "prefix", sys.base_prefix)
+    monkeypatch.setenv("PATH", f"{stable_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    assert install_mod.python_dir() == (str(stable_bin), True)
+
+    # Relative PATH entries become absolute without collapsing symlinked .. segments.
+    target_deep = tmp_path / "target" / "deep"
+    target_bin = tmp_path / "target" / "bin"
+    target_deep.mkdir(parents=True)
+    target_bin.mkdir(parents=True)
+    (target_bin / "python3").symlink_to(Path(sys.executable).resolve())
+    link = tmp_path / "link"
+    link.symlink_to(target_deep)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"link/../bin{os.pathsep}{os.environ.get('PATH', '')}")
+    assert install_mod.python_dir() == (f"{tmp_path}/link/../bin", True)
+
+    # Inside a virtualenv, an external symlink to base python does not leave the virtualenv.
+    venv_dir = tmp_path / "venv"
+    venv_bin = venv_dir / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / "python"
+    venv_py.symlink_to(Path(sys.executable).resolve())
+    monkeypatch.setattr(sys, "prefix", str(venv_dir))
+    monkeypatch.setattr(sys, "executable", str(venv_py))
+    monkeypatch.setenv("PATH", f"{stable_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    assert install_mod.python_dir() == (str(venv_bin), False)
+
+    # When PATH python3 points to a different binary outside a venv, fall back to sys.executable's parent.
+    other_bin = tmp_path / "other_bin"
+    other_bin.mkdir()
+    other_python = other_bin / "python3"
+    other_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    other_python.chmod(0o755)
+    monkeypatch.setattr(sys, "prefix", sys.base_prefix)
+    monkeypatch.setenv("PATH", str(other_bin))
+    assert install_mod.python_dir() == (str(venv_bin), False)
+
+
+def test_tool_path_preserves_original_path_order(tmp_path, monkeypatch):
+    first_bin = tmp_path / "first_bin"
+    second_bin = tmp_path / "second_bin"
+    first_bin.mkdir()
+    second_bin.mkdir()
+
+    # gallery-dl exists in both bins (first_bin should win); python3 and other tools live in second_bin.
+    for folder in (first_bin, second_bin):
+        gdl = folder / "gallery-dl"
+        gdl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        gdl.chmod(0o755)
+    for name in ("yt-dlp", "ffmpeg"):
+        tool = second_bin / name
+        tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        tool.chmod(0o755)
+    (second_bin / "python3").symlink_to(Path(sys.executable).resolve())
+
+    monkeypatch.setattr(sys, "prefix", sys.base_prefix)
+    monkeypatch.setenv("PATH", f"{first_bin}{os.pathsep}{second_bin}")
+    entries = install_mod.tool_path().split(os.pathsep)
+    assert entries.index(str(first_bin)) < entries.index(str(second_bin))
 
 
 def test_install_no_load_renders_valid_plist_and_copies_scripts(workspace, stub_tools, monkeypatch):
@@ -40,13 +110,13 @@ def test_install_no_load_renders_valid_plist_and_copies_scripts(workspace, stub_
 
 
 def test_install_cli_no_load(workspace, stub_tools):
-    # Verify CLI invocation succeeds with --no-load into an isolated HOME LaunchAgents dir.
+    # Invoke ./install directly so the shebang resolves via PATH to pytest's interpreter.
     fake_home = workspace["tmp"] / "home"
     fake_home.mkdir()
     env = stub_tools["env"](HOME=str(fake_home))
     res = subprocess.run(
         [
-            sys.executable, INSTALL_SCRIPT, "--no-load",
+            INSTALL_SCRIPT, "--no-load",
             "--state", workspace["state"],
             "--inbox", workspace["inbox"],
             "--queue", workspace["queue"],
