@@ -110,9 +110,33 @@ sys.exit(1)
 """
 
 
+def _python_bin_dir(tmp_path):
+    """Return a directory containing a python3 executable matching sys.executable."""
+    exe = Path(sys.executable)
+    candidate = exe.parent / "python3"
+    if candidate.exists() and candidate.resolve() == exe.resolve():
+        return str(exe.parent)
+    shim_dir = tmp_path / "py_bin"
+    shim_dir.mkdir(exist_ok=True)
+    shim = shim_dir / "python3"
+    if not shim.exists():
+        shim.symlink_to(exe)
+    return str(shim_dir)
+
+
 @pytest.fixture
 def repo_root():
     return REPO_ROOT
+
+
+@pytest.fixture
+def python_env(tmp_path):
+    """Environment whose PATH resolves `python3` to the active pytest interpreter."""
+    env = os.environ.copy()
+    py_dir = _python_bin_dir(tmp_path)
+    existing = env.get("PATH", "")
+    env["PATH"] = f"{py_dir}{os.pathsep}{existing}" if existing else py_dir
+    return env
 
 
 @pytest.fixture
@@ -131,9 +155,10 @@ def stub_tools(tmp_path):
         script.write_text(body, encoding="utf-8")
         script.chmod(0o755)
 
+    python_dir = _python_bin_dir(tmp_path)
+
     def make_env(**extra):
         env = os.environ.copy()
-        python_dir = str(Path(sys.executable).parent)
         env["PATH"] = os.pathsep.join([str(bin_dir), python_dir, "/usr/bin", "/bin"])
         env["STUB_LOG"] = str(log_file)
         env.update(extra)

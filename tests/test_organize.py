@@ -48,7 +48,7 @@ def test_read_mapping_validation(tmp_path):
     assert "escape" in invalid
 
 
-def test_organize_dry_run_and_move_preserves_birthtime(workspace):
+def test_organize_dry_run_and_move_preserves_birthtime(workspace, python_env):
     dest_dir = workspace["root"] / "Art" / "Origami"
     dest_dir.mkdir(parents=True)
     workspace["mapping"].write_text(
@@ -65,7 +65,7 @@ def test_organize_dry_run_and_move_preserves_birthtime(workspace):
 
     dry = subprocess.run(
         [ORGANIZE_SCRIPT, "--dry-run", "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
-        capture_output=True, text=True, check=True,
+        env=python_env, capture_output=True, text=True, check=True,
     )
     assert "Would move:" in dry.stdout
     assert "Unmapped r/fractals: 1 file(s)" in dry.stdout
@@ -73,7 +73,7 @@ def test_organize_dry_run_and_move_preserves_birthtime(workspace):
 
     real = subprocess.run(
         [ORGANIZE_SCRIPT, "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
-        capture_output=True, text=True, check=True,
+        env=python_env, capture_output=True, text=True, check=True,
     )
     assert "1 moved, 1 unmapped" in real.stdout
     moved_file = dest_dir / f1
@@ -88,7 +88,7 @@ def test_organize_dry_run_and_move_preserves_birthtime(workspace):
     assert row[1] is not None
 
 
-def test_recover_moves_reconciles_interrupted_copy(workspace):
+def test_recover_moves_reconciles_interrupted_copy(workspace, python_env):
     dest_dir = workspace["root"] / "Art"
     dest_dir.mkdir(parents=True)
     workspace["mapping"].write_text(
@@ -105,7 +105,7 @@ def test_recover_moves_reconciles_interrupted_copy(workspace):
 
     res = subprocess.run(
         [ORGANIZE_SCRIPT, "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", workspace["mapping"]],
-        capture_output=True, text=True, check=True,
+        env=python_env, capture_output=True, text=True, check=True,
     )
     assert "Recovered move:" in res.stdout
     assert not src.exists()

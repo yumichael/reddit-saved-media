@@ -25,12 +25,20 @@ SCRIPTS = (
 LAUNCHCTL = "/bin/launchctl"
 
 
+def python_dir():
+    resolved_current = Path(sys.executable).resolve()
+    which_python = shutil.which("python3")
+    if which_python and Path(which_python).resolve() == resolved_current:
+        return str(Path(which_python).parent)
+    return str(Path(sys.executable).parent)
+
+
 def tool_path():
     tools = {name: shutil.which(name) for name in ("gallery-dl", "yt-dlp", "ffmpeg")}
     missing = [name for name, path in tools.items() if not path]
     if missing:
         raise OSError(f"Install these tools and make them available on PATH: {', '.join(missing)}")
-    directories = [str(Path(sys.executable).parent), *[str(Path(path).parent) for path in tools.values()]]
+    directories = [python_dir(), *[str(Path(path).parent) for path in tools.values()]]
     directories += ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     return os.pathsep.join(dict.fromkeys(directories))
 
