@@ -619,8 +619,18 @@ def test_dry_run_is_archive_aware_read_only_and_lock_free(workspace, stub_tools)
             "INSERT INTO resolved_sources VALUES ('origcached', ?)",
             (json.dumps(make_post_data("origcached", kind="image", content_url="https://i.redd.it/orig.png")),),
         )
-        # Malformed cache entry should be ignored cleanly without crashing dry-run.
+        # Malformed cache entries (bad JSON or structurally invalid sources) are ignored without crashing dry-run.
         db.execute("INSERT INTO resolved_sources VALUES ('corruptcache', '{not-json')")
+        db.execute(
+            "INSERT INTO resolved_sources VALUES ('unres1', ?)",
+            (json.dumps({
+                "post_id": "unres1",
+                "kind": "gallery",
+                "content_url": "",
+                "gallery_size": 2,
+                "sources": [{}],
+            }),),
+        )
 
     # Corrupt paths.json and held run.lock must not block read-only --dry-run.
     (workspace["state"] / "paths.json").write_text("{corrupt", encoding="utf-8")
@@ -685,3 +695,17 @@ def test_dry_run_is_archive_aware_read_only_and_lock_free(workspace, stub_tools)
         env=stub_tools["env"](), capture_output=True, text=True,
     )
     assert res_bad_flags.returncode == 2
+
+    # 4. Unreadable state directory reports an archive read error instead of "no archive yet".
+    locked_state = workspace["tmp"] / "locked-state"
+    locked_state.mkdir()
+    locked_state.chmod(0o000)
+    try:
+        res_perm = subprocess.run(
+            [DOWNLOAD_SCRIPT, "--dry-run", "--state", locked_state, cap_clean],
+            env=stub_tools["env"](), capture_output=True, text=True,
+        )
+        assert res_perm.returncode == 1
+        assert "Could not read archive for dry-run" in res_perm.stdout
+    finally:
+        locked_state.chmod(0o700)

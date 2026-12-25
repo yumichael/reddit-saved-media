@@ -401,16 +401,43 @@ def plan_items(posts, known_sources=None, *, cache_hits=None):
     return ready, unresolved, resolved
 
 
+def _valid_cached_source(parsed):
+    if not isinstance(parsed, dict):
+        return False
+    if not (
+        isinstance(parsed.get("post_id"), str)
+        and isinstance(parsed.get("kind"), str)
+        and isinstance(parsed.get("content_url"), str)
+        and type(parsed.get("gallery_size")) is int
+        and parsed["gallery_size"] >= 0
+        and isinstance(parsed.get("sources"), list)
+    ):
+        return False
+    if "resolved_kind" in parsed and not isinstance(parsed["resolved_kind"], str):
+        return False
+    if "no_media" in parsed and not isinstance(parsed["no_media"], bool):
+        return False
+    return all(
+        isinstance(item, dict)
+        and isinstance(item.get("kind"), str)
+        and isinstance(item.get("url"), str)
+        and type(item.get("index")) is int
+        and item["index"] >= 0
+        for item in parsed["sources"]
+    )
+
+
 def _read_dry_run_archive(state):
     """Read known_sources, archived media keys, and failure counts read-only without run.lock."""
     archive = Path(state).expanduser() / "archive.sqlite3"
-    if not archive.exists():
+    try:
+        archive.lstat()
+    except FileNotFoundError:
         return False, {}, set(), {}
 
     known_sources = {}
     archived_keys = set()
     failure_attempts = {}
-    required_cache_keys = {"post_id", "kind", "content_url", "sources", "gallery_size"}
     uri = f"{archive.resolve().as_uri()}?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
         db.execute("BEGIN")
@@ -422,7 +449,7 @@ def _read_dry_run_archive(state):
                         parsed = json.loads(raw_details)
                     except ValueError:
                         continue
-                    if isinstance(parsed, dict) and required_cache_keys <= parsed.keys():
+                    if _valid_cached_source(parsed):
                         known_sources[post_id] = parsed
             if "media" in tables:
                 archived_keys = {(post_id, item) for post_id, item in db.execute("SELECT post_id, item FROM media")}
@@ -524,6 +551,7 @@ def main():
         parser.error("the following arguments are required: capture")
     if args.dry_run and args.rename_queued:
         parser.error("--dry-run cannot be combined with --rename-queued")
+    args.state = args.state.expanduser()
 
     posts = []
     supplemental = []
