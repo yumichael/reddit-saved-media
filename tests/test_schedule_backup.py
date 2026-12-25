@@ -26,6 +26,7 @@ def test_schedule_processes_oldest_first_tracks_coverage_and_rotates_backups(wor
 
     cmd = [
         SCHEDULE_SCRIPT,
+        "--interval", "0",
         "--inbox", workspace["inbox"],
         "--state", workspace["state"],
         "--queue", workspace["queue"],
@@ -65,26 +66,38 @@ def test_schedule_processes_oldest_first_tracks_coverage_and_rotates_backups(wor
     cap3 = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.json"
     cap3.write_text(
         make_capture_json(
-            [make_post_data("p3", feed_index=0), make_post_data("p2", feed_index=1)],
+            [
+                make_post_data("p3", feed_index=0),
+                make_post_data("p2", feed_index=1),
+                make_post_data("p1", feed_index=2),
+            ],
             captured_at="2026-12-24T14:00:00Z",
         ),
         encoding="utf-8",
     )
+    # With --batch-size 1, budget is shared across captures: cap2 completes, cap3 is deferred (75), and backup updates.
+    res_limited = subprocess.run([*cmd, "--batch-size", "1"], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_limited.returncode == 75, res_limited.stdout + res_limited.stderr
+    assert "Batch limit reached" in res_limited.stdout
+    assert (workspace["inbox"] / "Processed" / cap2.name).is_file()
+    assert cap3.is_file()
+    assert prev_zip.is_file()
+    assert backup.read_manifest(prev_zip) == manifest1
+
+    # Next run finishes cap3 cleanly.
     res2 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
     assert res2.returncode == 0, res2.stdout + res2.stderr
-    assert (workspace["inbox"] / "Processed" / cap2.name).is_file()
     assert (workspace["inbox"] / "Processed" / cap3.name).is_file()
     with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
         assert capture_mod.get_coverage_state(db)[0] == "p3"
         assert capture_mod.list_open_gaps(db) == []
-    assert prev_zip.is_file()
-    assert backup.read_manifest(prev_zip) == manifest1
     assert backup.read_manifest(latest_zip)["files"] != manifest1["files"]
 
 
 def test_schedule_records_and_later_closes_coverage_gap_without_blocking_downloads(workspace, stub_tools):
     cmd = [
         SCHEDULE_SCRIPT,
+        "--interval", "0",
         "--inbox", workspace["inbox"],
         "--state", workspace["state"],
         "--queue", workspace["queue"],
@@ -237,9 +250,14 @@ def test_schedule_warns_on_legacy_html_and_rotates_large_log(workspace, stub_too
 
     legacy = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.html"
     legacy.write_text("<html></html>", encoding="utf-8")
+    bad_json = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    good_json = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
+    good_json.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
     res = subprocess.run(
         [
             SCHEDULE_SCRIPT,
+            "--interval", "0",
             "--inbox", workspace["inbox"],
             "--state", workspace["state"],
             "--queue", workspace["queue"],
@@ -247,8 +265,12 @@ def test_schedule_warns_on_legacy_html_and_rotates_large_log(workspace, stub_too
         ],
         env=stub_tools["env"](), capture_output=True, text=True,
     )
-    assert res.returncode == 0
+    assert res.returncode == 3
     assert "Ignoring 1 legacy HTML file(s)" in res.stdout
+    assert "Skipping invalid capture" in res.stdout
+    assert bad_json.is_file()
+    assert (workspace["inbox"] / "Processed" / good_json.name).is_file()
+    assert (workspace["backup"] / backup.LATEST).is_file()
 
 
 def test_schedule_uses_paths_json_and_blocks_unmounted_queue_parent(workspace, stub_tools):

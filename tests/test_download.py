@@ -230,6 +230,36 @@ def test_unresolved_post_retried_and_cleared_when_later_capture_resolves(workspa
         assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == []
         assert db.execute("SELECT COUNT(*) FROM media WHERE post_id = 'g1'").fetchone()[0] == 2
 
+    # Unresolved crosspost later resolved to an external non-media link is cached and cleared from unresolved_posts.
+    cap3 = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.json"
+    cap3.write_text(
+        make_capture_json([make_post_data("xp1", feed_index=0, kind="crosspost", content_url="https://www.reddit.com/r/origami/comments/orig9/x/")]),
+        encoding="utf-8",
+    )
+    assert subprocess.run([*cmd_base, cap3], env=stub_tools["env"](), capture_output=True).returncode == 3
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == [("xp1",)]
+
+    cap4 = workspace["inbox"] / "reddit-saved-2026-12-24T15-00-00-000Z.json"
+    cap4.write_text(
+        make_capture_json([
+            make_post_data(
+                "xp1",
+                feed_index=0,
+                kind="crosspost",
+                resolved_kind="link",
+                content_url="https://example.com/article",
+            )
+        ]),
+        encoding="utf-8",
+    )
+    res4 = subprocess.run([*cmd_base, cap4], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res4.returncode == 0, res4.stdout + res4.stderr
+    assert "1 external link post(s) skipped" in res4.stdout
+    with sqlite3.connect(workspace["state"] / "archive.sqlite3") as db:
+        assert db.execute("SELECT post_id FROM unresolved_posts").fetchall() == []
+        assert db.execute("SELECT post_id FROM resolved_sources WHERE post_id = 'xp1'").fetchone() == ("xp1",)
+
 
 def test_crosspost_and_multimedia_videos_preserve_audio_and_gif_uses_video_only(workspace, stub_tools):
     capture = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"

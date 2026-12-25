@@ -80,10 +80,20 @@ def confirmed_empty(post):
     )
 
 
+def confirmed_external_link(post):
+    return (
+        post["kind"] == "crosspost"
+        and post.get("resolved_kind") == "link"
+        and bool(post["content_url"])
+        and not image_source(post["content_url"])
+        and not video_manifests(post["content_url"])
+    )
+
+
 def media_for(post):
     kind = post["kind"]
     source = post["content_url"]
-    if confirmed_empty(post):
+    if confirmed_empty(post) or confirmed_external_link(post):
         return []
     indexed = {}
     for item in post["sources"]:
@@ -95,8 +105,6 @@ def media_for(post):
         if not expected or indexed.keys() != expected:
             raise ValueError(f"gallery or mixed-media post has {len(indexed)} source items for {len(expected) or 'an unknown number of'} positions")
         return [(index, validate_sources(indexed[index])) for index in sorted(expected)]
-    if kind == "crosspost" and post.get("resolved_kind") == "link" and not image_source(source) and not video_manifests(source):
-        return []
     if kind in {"image", "gif", "link", "crosspost"} and image_source(source):
         return [(0, [source])]
     if kind in {"video", "gif", "crosspost", "multi_media"}:
@@ -327,9 +335,9 @@ def plan_items(posts, known_sources=None):
                 unresolved[post["post_id"]] = str(error)
                 note(f"https://www.reddit.com/comments/{post['post_id']}/ {error}")
                 continue
-        if items or confirmed_empty(post):
+        if items or confirmed_empty(post) or confirmed_external_link(post):
             resolved[post["post_id"]] = post
-        elif (post["kind"] == "link" or post.get("resolved_kind") == "link") and post["content_url"]:
+        if not items and (post["kind"] == "link" or confirmed_external_link(post)) and post["content_url"]:
             skipped_links += 1
         ready.extend((post, index, urls) for index, urls in items)
     extra = f", {skipped_links} external link post(s) skipped" if skipped_links else ""
@@ -371,6 +379,7 @@ def main():
     parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to installed mapping or the queue parent")
     parser.add_argument("--batch-size", type=int, default=100, help="maximum source items attempted per run")
     parser.add_argument("--interval", type=float, default=3, help="seconds between source items")
+    parser.add_argument("--summary-json", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.batch_size < 1 or args.interval < 0:
         parser.error("batch size must be positive and interval must be nonnegative")
@@ -437,7 +446,8 @@ def main():
             with db:
                 db.executemany("INSERT OR REPLACE INTO unresolved_posts VALUES (?, ?)", unresolved.items())
                 db.executemany("DELETE FROM unresolved_posts WHERE post_id=?", (
-                    (post_id,) for post_id, post in resolved.items() if confirmed_empty(post)
+                    (post_id,) for post_id, post in resolved.items()
+                    if confirmed_empty(post) or confirmed_external_link(post)
                 ))
                 db.executemany("INSERT OR REPLACE INTO resolved_sources VALUES (?, ?)", (
                     (post_id, json.dumps(post, ensure_ascii=False)) for post_id, post in resolved.items()
@@ -509,6 +519,8 @@ def main():
             return 1
         finally:
             db.close()
+    if args.summary_json is not None:
+        atomic_write(args.summary_json, json.dumps({"attempts": attempts}) + "\n", 0o600)
     note(f"{downloaded} queued, {archived} archived, {failed} download errors, {exhausted} items out of retries")
     if publish_failed:
         return 1

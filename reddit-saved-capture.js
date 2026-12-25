@@ -60,6 +60,8 @@
     const cards = new Map();
     const skippedIndices = new Set();
     const unidentifiedCards = new Set();
+    const knownCardIds = new WeakMap();
+    const knownPostIndices = new Set();
 
     const control = document.createElement("div");
     control.id = controlId;
@@ -359,11 +361,26 @@
       }
       const id = postId(card.getAttribute("permalink")) ||
         /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
+      const idx = parseFeedIndex(card.getAttribute("feedindex"));
       if (!id) {
+        // Ignore virtualized teardown of already-identified nodes or placeholder skeletons for captured slots.
+        if (knownCardIds.has(card) || (idx !== null && knownPostIndices.has(idx))) {
+          unidentifiedCards.delete(card);
+          return;
+        }
         unidentifiedCards.add(card);
         return;
       }
+      knownCardIds.set(card, id);
       unidentifiedCards.delete(card);
+      if (idx !== null) {
+        knownPostIndices.add(idx);
+        for (const pending of unidentifiedCards) {
+          if (parseFeedIndex(pending.getAttribute("feedindex")) === idx) {
+            unidentifiedCards.delete(pending);
+          }
+        }
+      }
       const entry = cards.get(id) ?? {
         id,
         attributes: {"post-id": `t3_${id}`},
@@ -405,6 +422,15 @@
 
     function orderedEntries() {
       return Array.from(cards.values()).sort((left, right) => position(left) - position(right));
+    }
+
+    function snapshotEntries(entries) {
+      return entries.map(entry => ({
+        id: entry.id,
+        attributes: {...entry.attributes},
+        gallerySize: entry.gallerySize,
+        sources: new Map([...entry.sources.entries()].map(([key, item]) => [key, {...item}])),
+      }));
     }
 
     function analyzeCoverage(entries) {
@@ -486,6 +512,7 @@
         startsAtTop,
         effectiveSkipped: [...effectiveSkipped].sort((a, b) => a - b),
         internalGaps,
+        duplicateIndexCount,
         missingIndexCount,
         unidentifiedCount,
         warnings,
@@ -607,9 +634,16 @@
     save.addEventListener("click", async () => {
       if (busy) return;
       collectVisibleCards();
-      const entries = orderedEntries();
+      const entries = snapshotEntries(orderedEntries());
       if (!entries.length) return;
       const coverage = analyzeCoverage(entries);
+      if (coverage.duplicateIndexCount) {
+        window.alert(
+          `Cannot save capture: ${coverage.duplicateIndexCount} duplicate feedindex value(s) detected. ` +
+          "Scroll briefly or reload the Saved page so Reddit assigns unique feed positions before saving."
+        );
+        return;
+      }
       if (coverage.warnings.length) {
         const proceed = window.confirm(
           "Capture integrity warning:\n\n" +
