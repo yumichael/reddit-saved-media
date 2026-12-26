@@ -1,6 +1,6 @@
 # Reddit Saved Media
 
-Capture the Reddit Saved posts you scroll through in Chrome and queue their source media in Finder. This is a macOS workflow for manually capturing the listing as validated Capture Contract v1 JSON and automatically processing the resulting local captures. The downloader reads source URLs from the capture without sending your Reddit login cookies or OAuth credentials.
+Capture the Reddit Saved posts you scroll through in Chrome and queue their source media in Finder. This is a macOS workflow for manually capturing the listing as validated Capture Contract v1 JSON and automatically processing the resulting local captures. The downloader reads source URLs from the capture without sending your Reddit login cookies or OAuth credentials. For internal invariants, cross-file couplings, and load-bearing design decisions, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Install on macOS
 
