@@ -501,7 +501,7 @@
       const titleSuffix = rememberedTarget.title ? ` (“${shortLabel(rememberedTarget.title)}”)` : "";
       if (overlap.reached) {
         targetText.textContent = overlap.viaAnchor
-          ? `✓ Reached last capture via anchor ${overlap.matchedId} (top ${rememberedTarget.postId} not present)`
+          ? `✓ Reached last capture via anchor ${overlap.matchedId}`
           : `✓ Reached last capture target ${rememberedTarget.postId}${titleSuffix}`;
       } else {
         targetText.textContent = `Last capture top: ${rememberedTarget.postId}${titleSuffix} — scroll further to overlap`;
