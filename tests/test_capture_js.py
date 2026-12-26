@@ -1,0 +1,444 @@
+"""Tests for reddit-saved-capture.js syntax and browser HUD behavior via JavaScriptCore."""
+
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+import reddit_saved_capture as capture_mod
+from tests.helpers import REPO_ROOT
+
+
+JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+CAPTURE_JS = REPO_ROOT / "reddit-saved-capture.js"
+
+
+pytestmark = pytest.mark.skipif(not JSC.is_file(), reason="macOS JavaScriptCore (jsc) is unavailable")
+
+
+def test_capture_js_syntax():
+    res = subprocess.run(
+        [JSC, "-e", f"checkSyntax({json.dumps(str(CAPTURE_JS))}); print('ok')"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.strip() == "ok"
+
+
+HARNESS_JS = r"""
+const scriptPath = arguments[0];
+const savedLogs = [];
+const exportedBlobs = [];
+const confirms = [];
+const alerts = [];
+const storageMap = new Map();
+const fetchLog = [];
+let confirmResult = true;
+let nextTimerId = 1;
+const timers = new Map();
+
+function setTimeout(fn, ms) {
+  const id = nextTimerId++;
+  timers.set(id, {fn, ms: ms || 0});
+  return id;
+}
+function clearTimeout(id) {
+  timers.delete(id);
+}
+function runAllTimers() {
+  let guard = 0;
+  while (timers.size && guard < 200) {
+    guard += 1;
+    const [[id, entry]] = timers.entries();
+    timers.delete(id);
+    entry.fn();
+  }
+}
+
+class FakeAbortSignal {
+  constructor() {
+    this.aborted = false;
+    this._listeners = [];
+  }
+  addEventListener(type, fn, opts) {
+    if (type !== "abort") return;
+    this._listeners.push({fn, once: Boolean(opts && opts.once)});
+  }
+  removeEventListener(type, fn) {
+    if (type !== "abort") return;
+    this._listeners = this._listeners.filter(item => item.fn !== fn);
+  }
+  _trigger() {
+    if (this.aborted) return;
+    this.aborted = true;
+    const list = [...this._listeners];
+    this._listeners = [];
+    for (const item of list) item.fn();
+  }
+}
+class FakeAbortController {
+  constructor() { this.signal = new FakeAbortSignal(); }
+  abort() { this.signal._trigger(); }
+}
+globalThis.AbortController = FakeAbortController;
+
+class FakeURL {
+  constructor(raw, base) {
+    let href = String(raw || "");
+    if (base && href.startsWith("/")) href = String(base).replace(/\/$/, "") + href;
+    const m = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i.exec(href);
+    if (!m) throw new TypeError("Invalid URL: " + raw);
+    this.protocol = m[1].toLowerCase() + ":";
+    this.hostname = m[2].toLowerCase();
+    this.pathname = m[3] || "/";
+    this.search = m[4] || "";
+    this.hash = m[5] || "";
+    this.username = "";
+    this.password = "";
+    this.href = this.protocol + "//" + this.hostname + this.pathname + this.search + this.hash;
+  }
+}
+FakeURL.createObjectURL = (blob) => {
+  exportedBlobs.push(blob.parts.join(""));
+  return "blob:fake-" + exportedBlobs.length;
+};
+FakeURL.revokeObjectURL = () => {};
+globalThis.URL = FakeURL;
+
+class FakeBlob {
+  constructor(parts, opts) { this.parts = parts; this.opts = opts; }
+}
+globalThis.Blob = FakeBlob;
+
+globalThis.Node = {ELEMENT_NODE: 1};
+
+class FakeElement {
+  constructor(tag, attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.nodeType = 1;
+    this.attrs = new Map(Object.entries(attrs));
+    this.children = [];
+    this.parentElement = null;
+    this.textContent = "";
+    this.style = {
+      _cssText: "",
+      display: "",
+      get cssText() { return this._cssText; },
+      set cssText(v) { this._cssText = String(v); },
+    };
+    this.disabled = false;
+    this._listeners = new Map();
+  }
+  get id() { return this.attrs.get("id") || ""; }
+  set id(v) { this.attrs.set("id", String(v)); }
+  get attributes() {
+    return [...this.attrs.entries()].map(([name, value]) => ({name, value}));
+  }
+  setAttribute(name, value) { this.attrs.set(name, String(value)); }
+  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+  hasAttribute(name) { return this.attrs.has(name); }
+  append(...nodes) {
+    for (const node of nodes) {
+      node.parentElement = this;
+      this.children.push(node);
+    }
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  click() {
+    if (this.disabled) return;
+    for (const fn of (this._listeners.get("click") || [])) fn();
+  }
+  matches(selector) {
+    return selector.split(",").map(s => s.trim()).some(part => {
+      if (part === this.tagName.toLowerCase()) return true;
+      if (part === "[feedindex]") return this.hasAttribute("feedindex");
+      return false;
+    });
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+const body = new FakeElement("body");
+const feed = new FakeElement("shreddit-feed");
+body.append(feed);
+
+let activeObserverCb = null;
+class FakeMutationObserver {
+  constructor(cb) { this.cb = cb; }
+  observe() { activeObserverCb = this.cb; }
+  disconnect() {}
+}
+globalThis.MutationObserver = FakeMutationObserver;
+
+globalThis.location = {
+  hostname: "www.reddit.com",
+  pathname: "/user/TestUser/saved/",
+  origin: "https://www.reddit.com",
+};
+globalThis.localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => storageMap.set(k, String(v)),
+  removeItem: (k) => storageMap.delete(k),
+};
+globalThis.window = {
+  localStorage: globalThis.localStorage,
+  alert: (msg) => alerts.push(msg),
+  confirm: (msg) => { confirms.push(msg); return confirmResult; },
+};
+globalThis.console = {
+  warn: (...args) => savedLogs.push(args.join(" ")),
+  log: (...args) => savedLogs.push(args.join(" ")),
+};
+
+function makePostCard(attrs) {
+  return new FakeElement("shreddit-post", attrs);
+}
+
+// Seed initial remembered target in localStorage before loading the script.
+const targetKey = "local.reddit-saved-media.last-saved-top:v1:testuser";
+storageMap.set(targetKey, JSON.stringify({
+  postId: "oldtop",
+  anchorIds: ["oldtop", "anchor2"],
+  title: "Old Top Post",
+  savedAt: "2026-12-20T00:00:00.000Z",
+}));
+
+// Seed two initial posts: slot 0 complete image, slot 1 incomplete crosspost, slot 2 incomplete video.
+feed.append(makePostCard({
+  "post-id": "t3_newtop",
+  "permalink": "/r/origami/comments/newtop/new_top/",
+  "post-title": "New Top Post",
+  "subreddit-prefixed-name": "r/origami",
+  "post-type": "image",
+  "content-href": "https://i.redd.it/newtop.png",
+  "feedindex": "0",
+  "author": "alice",
+  "created-timestamp": "2026-12-25T10:00:00Z",
+}));
+feed.append(makePostCard({
+  "post-id": "t3_xpost1",
+  "permalink": "/r/origami/comments/xpost1/crosspost_one/",
+  "post-title": "Crosspost One",
+  "subreddit-prefixed-name": "r/origami",
+  "post-type": "crosspost",
+  "content-href": "/r/art/comments/orig1/original_one/",
+  "feedindex": "1",
+  "author": "bob",
+  "created-timestamp": "2026-12-25T09:00:00Z",
+}));
+feed.append(makePostCard({
+  "post-id": "t3_xpost2",
+  "permalink": "/r/origami/comments/xpost2/crosspost_two/",
+  "post-title": "Crosspost Two",
+  "subreddit-prefixed-name": "r/origami",
+  "post-type": "crosspost",
+  "content-href": "/r/art/comments/orig2/original_two/",
+  "feedindex": "2",
+  "author": "carol",
+  "created-timestamp": "2026-12-25T08:00:00Z",
+}));
+
+// Support inertHTML(<template>) parsing for recovered shreddit-post cards in fetch responses.
+globalThis.document = {
+  body,
+  documentElement: body,
+  getElementById(id) {
+    const visit = (n) => {
+      if (n.id === id) return n;
+      for (const c of n.children) {
+        const hit = visit(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return visit(body);
+  },
+  querySelector(sel) { return body.querySelector(sel); },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _html: "",
+        set innerHTML(v) { this._html = v; },
+        get content() {
+          const frag = new FakeElement("fragment");
+          const m = /data-test-post="([^"]+)" data-href="([^"]+)"/.exec(this._html);
+          if (m) {
+            frag.append(makePostCard({
+              "post-id": "t3_" + m[1],
+              "permalink": "/r/art/comments/" + m[1] + "/recovered/",
+              "post-type": "image",
+              "content-href": m[2],
+            }));
+          }
+          return frag;
+        },
+      };
+    }
+    return new FakeElement(tag);
+  },
+};
+
+let pendingFetchResolvers = [];
+globalThis.fetch = (url, opts) => {
+  fetchLog.push(url);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error("AbortError"));
+    opts.signal.addEventListener("abort", onAbort, {once: true});
+    if (url.includes("/comments/orig1/")) {
+      resolve({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve('<shreddit-post data-test-post="orig1" data-href="https://i.redd.it/orig1.png"></shreddit-post>'),
+      });
+    } else {
+      // Hold orig2 open until test triggers Cancel or Save now.
+      pendingFetchResolvers.push({resolve, reject, signal: opts.signal});
+    }
+  });
+};
+
+load(scriptPath);
+
+const control = document.getElementById("local-saved-post-capture");
+const statusEl = control.querySelectorAll("span")[0];
+const targetEl = control.querySelectorAll("span")[1];
+const buttons = control.querySelectorAll("button");
+const saveBtn = buttons.find(b => b.textContent.includes("Save captured"));
+const saveNowBtn = buttons.find(b => b.textContent === "Save now");
+const cancelBtn = buttons.find(b => b.textContent === "Cancel");
+const clearTargetBtn = buttons.find(b => b.textContent === "Clear target");
+
+function assert(cond, msg) {
+  if (!cond) throw new Error("ASSERTION FAILED: " + msg);
+}
+
+// 1. Live incomplete count & unreached scroll target.
+assert(statusEl.textContent.includes("3 posts captured"), "initial post count: " + statusEl.textContent);
+assert(statusEl.textContent.includes("2 need source recovery"), "initial incomplete count: " + statusEl.textContent);
+assert(targetEl.textContent.includes("Last capture top: oldtop"), "unreached target text: " + targetEl.textContent);
+assert(control.style.cssText.includes("#172122"), "normal style before overlap");
+
+// 2. Clicking Save before overlapping target triggers window.confirm; declining aborts cleanly.
+confirmResult = false;
+saveBtn.click();
+assert(confirms.length === 1 && confirms[0].includes("oldtop"), "confirm warned about unreached target");
+assert(fetchLog.length === 0, "no fetch when confirm declined");
+
+// 3. Scrolling past anchor2 (even when oldtop was unsaved!) marks target reached in green.
+const anchorCard = makePostCard({
+  "post-id": "t3_anchor2",
+  "permalink": "/r/origami/comments/anchor2/anchor_two/",
+  "post-title": "Anchor Two",
+  "subreddit-prefixed-name": "r/origami",
+  "post-type": "image",
+  "content-href": "https://i.redd.it/anchor2.png",
+  "feedindex": "3",
+  "author": "dave",
+  "created-timestamp": "2026-12-25T07:00:00Z",
+});
+feed.append(anchorCard);
+activeObserverCb([{type: "childList", target: feed, addedNodes: [anchorCard], removedNodes: []}]);
+assert(targetEl.textContent.includes("Reached last capture via anchor anchor2"), "anchor overlap text: " + targetEl.textContent);
+assert(control.style.cssText.includes("#14532d"), "green style after reaching target");
+
+// 4. Start Save -> orig1 recovers -> Cancel aborts sleep/orig2, keeps orig1 in memory, exports nothing.
+async function runAsyncChecks() {
+  confirmResult = true;
+  saveBtn.click();
+  // Drain microtasks so orig1 resolves and enters sleepAbortable before orig2.
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert(saveNowBtn.style.display === "", "Save now visible during enrichment");
+  assert(cancelBtn.style.display === "", "Cancel visible during enrichment");
+  assert(fetchLog.length === 1 && fetchLog[0] === "/comments/orig1/", "fetched orig1: " + JSON.stringify(fetchLog));
+
+  cancelBtn.click();
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+  assert(exportedBlobs.length === 0, "Cancel must not export");
+  assert(statusEl.textContent.includes("Recovery cancelled (1 recovered"), "Cancel status: " + statusEl.textContent);
+  assert(saveNowBtn.style.display === "none" && cancelBtn.style.display === "none", "buttons hidden after Cancel");
+  assert(JSON.parse(storageMap.get(targetKey)).postId === "oldtop", "Cancel must not overwrite localStorage target");
+
+  // 5. Clicking Save again skips already-recovered orig1, fetches only orig2, and Save now exports immediately.
+  fetchLog.length = 0;
+  saveBtn.click();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert(fetchLog.length === 1 && fetchLog[0] === "/comments/orig2/", "orig1 kept in memory, only fetched orig2: " + JSON.stringify(fetchLog));
+  assert(pendingFetchResolvers.length === 1, "orig2 fetch in flight");
+
+  saveNowBtn.click();
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+  assert(pendingFetchResolvers[0].signal.aborted === true, "Save now aborted in-flight fetch");
+  assert(exportedBlobs.length === 1, "Save now exported 1 capture");
+  assert(statusEl.textContent.includes("Saved early: 4 posts saved"), "Save now status: " + statusEl.textContent);
+  const newTarget = JSON.parse(storageMap.get(targetKey));
+  assert(newTarget.postId === "newtop", "localStorage updated to newtop: " + JSON.stringify(newTarget));
+  assert(newTarget.anchorIds.join(",") === "newtop,xpost1,xpost2,anchor2", "anchor window saved: " + JSON.stringify(newTarget.anchorIds));
+
+  // 6. Clear target button removes localStorage entry and hides the target row.
+  clearTargetBtn.click();
+  assert(!storageMap.has(targetKey), "Clear target removed localStorage key");
+  assert(control.style.cssText.includes("#172122"), "style returned to normal after clearing target");
+
+  // Print exported JSON payload for Python contract validation.
+  print("EXPORTED_JSON:" + exportedBlobs[0]);
+}
+
+runAsyncChecks().then(() => {
+  print("ALL_JS_CHECKS_PASSED");
+}).catch(err => {
+  print("JS_TEST_ERROR:" + err.message + "\n" + (err.stack || ""));
+  throw err;
+});
+"""
+
+
+def test_capture_js_hud_scroll_target_incomplete_counts_and_cancel_save_now(tmp_path):
+    harness = tmp_path / "harness.js"
+    harness.write_text(HARNESS_JS, encoding="utf-8")
+    res = subprocess.run(
+        [JSC, str(harness), "--", str(CAPTURE_JS)],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "ALL_JS_CHECKS_PASSED" in res.stdout, res.stdout + res.stderr
+
+    # Verify the exported JSON passes Capture Contract v1 validation in Python!
+    marker = "EXPORTED_JSON:"
+    start = res.stdout.index(marker) + len(marker)
+    end = res.stdout.index("\nALL_JS_CHECKS_PASSED")
+    exported_json = res.stdout[start:end]
+    cap_path = tmp_path / "reddit-saved-2026-12-25T10-00-00-000Z.json"
+    cap_path.write_text(exported_json, encoding="utf-8")
+
+    loaded = capture_mod.load_capture(cap_path)
+    assert loaded.starts_at_top is True
+    assert [p["post_id"] for p in loaded.posts] == ["newtop", "xpost1", "xpost2", "anchor2"]
+    # xpost1 kept its recovered image URL from before Cancel!
+    by_id = {p["post_id"]: p for p in loaded.posts}
+    assert by_id["xpost1"]["content_url"] == "https://i.redd.it/orig1.png"
+    assert by_id["xpost1"]["resolved_kind"] == "image"

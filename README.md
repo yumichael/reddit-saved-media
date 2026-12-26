@@ -22,8 +22,8 @@ The installer copies the runtime scripts to `~/Library/Application Support/Reddi
 
 1. Install [reddit-saved-capture.js](reddit-saved-capture.js) as a Tampermonkey/Userscripts userscript or run it once from **Chrome DevTools → Sources → Snippets** (`⌘Enter`) while logged into your Reddit Saved page.
 2. Start at the very top of your Saved page (`feedindex` `0`) and scroll normally. The collector retains cards as Reddit virtualizes the feed and records confirmed non-post slots (ads and saved comments).
-3. Watch the floating HUD in the bottom-right corner. If the capture does not start at slot `#0`, has internal feed gaps, or encounters unidentified post cards, the HUD turns bright red with the exact warning, and saving asks for explicit confirmation.
-4. Click **Save captured Reddit posts** and drop the resulting `reddit-saved-*.json` file into `~/gdrive/Reddit Saved Media/Captures`.
+3. Watch the floating HUD in the bottom-right corner. It shows the captured post count alongside a live count of incomplete cards needing source recovery, and remembers the top post (plus its 5-post anchor window) from your last clean capture in `localStorage` for that Reddit account. Once you scroll past the remembered target, the HUD turns green (use **Clear target** to reset it anytime). If the capture does not start at slot `#0`, has internal feed gaps, encounters unidentified post cards, or has not reached your remembered target, the HUD warns you and saving asks for explicit confirmation.
+4. Click **Save captured Reddit posts** and drop the resulting `reddit-saved-*.json` file into `~/gdrive/Reddit Saved Media/Captures`. During paced source recovery, the HUD displays live progress plus **Save now** (aborts remaining lookups and saves immediately with partial recoveries) and **Cancel** (aborts recovery without saving while keeping any already-recovered sources in memory for a later click).
 
 The collector records post metadata, source links, capture time, and continuity metadata (`starts_at_top`, `skipped_indices`, `unidentified_count`). Any gallery slides or videos with missing source links are reported in the run log.
 

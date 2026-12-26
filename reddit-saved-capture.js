@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.0.0
+// @version      1.1.0
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -16,11 +16,15 @@
   "use strict";
 
   const isReddit = ["www.reddit.com", "reddit.com"].includes(location.hostname);
-  const isSaved = /^\/(?:user|u)\/[^/]+\/saved\/?$/.test(location.pathname);
-  if (!isReddit || !isSaved) {
+  const savedMatch = /^\/(?:user|u)\/([^/]+)\/saved\/?$/.exec(location.pathname);
+  if (!isReddit || !savedMatch) {
     window.alert("Open your Reddit Saved page first.");
     return;
   }
+  const savedUser = savedMatch[1].toLowerCase();
+  const TARGET_STORAGE_KEY = `local.reddit-saved-media.last-saved-top:v1:${savedUser}`;
+  const TARGET_ANCHOR_WINDOW = 5;
+  const RECOVERABLE_KINDS = new Set(["crosspost", "multi_media", "gallery", "video", "gif"]);
 
   const controlId = "local-saved-post-capture";
   if (document.getElementById(controlId)) return;
@@ -41,18 +45,126 @@
   const NORMAL_STYLE = [
     "position:fixed", "right:16px", "bottom:16px", "z-index:2147483647",
     "background:#172122", "color:#ffffff", "border:2px solid #2d3f42",
-    "display:flex", "align-items:center", "gap:12px", "padding:12px 16px",
-    "border-radius:8px", "font:14px/1.35 system-ui", "max-width:min(680px, calc(100vw - 32px))",
+    "display:flex", "flex-direction:column", "gap:6px", "padding:12px 16px",
+    "border-radius:8px", "font:14px/1.35 system-ui", "max-width:min(720px, calc(100vw - 32px))",
     "box-shadow:0 6px 20px rgba(0,0,0,0.35)",
+  ].join(";");
+
+  const REACHED_STYLE = [
+    "position:fixed", "right:16px", "bottom:16px", "z-index:2147483647",
+    "background:#14532d", "color:#ffffff", "border:2px solid #86efac",
+    "display:flex", "flex-direction:column", "gap:6px", "padding:12px 16px",
+    "border-radius:8px", "font:14px/1.35 system-ui", "max-width:min(720px, calc(100vw - 32px))",
+    "box-shadow:0 6px 20px rgba(20,83,45,0.45)",
   ].join(";");
 
   const ALERT_STYLE = [
     "position:fixed", "right:16px", "bottom:16px", "z-index:2147483647",
     "background:#b91c1c", "color:#ffffff", "border:3px solid #fecaca",
-    "display:flex", "align-items:center", "gap:12px", "padding:14px 18px",
-    "border-radius:8px", "font:600 14px/1.35 system-ui", "max-width:min(720px, calc(100vw - 32px))",
+    "display:flex", "flex-direction:column", "gap:6px", "padding:14px 18px",
+    "border-radius:8px", "font:600 14px/1.35 system-ui", "max-width:min(740px, calc(100vw - 32px))",
     "box-shadow:0 8px 28px rgba(185,28,28,0.65)",
   ].join(";");
+
+  const PRIMARY_BUTTON_STYLE = [
+    "color:#172122", "background:#ffffff", "border:none",
+    "padding:6px 10px", "border-radius:4px", "font-weight:600", "cursor:pointer", "flex-shrink:0",
+  ].join(";");
+
+  const SECONDARY_BUTTON_STYLE = [
+    "color:#ffffff", "background:rgba(255,255,255,0.14)", "border:1px solid rgba(255,255,255,0.45)",
+    "padding:6px 10px", "border-radius:4px", "font-weight:600", "cursor:pointer", "flex-shrink:0",
+  ].join(";");
+
+  const SUBTLE_BUTTON_STYLE = [
+    "color:rgba(255,255,255,0.9)", "background:transparent", "border:1px solid rgba(255,255,255,0.35)",
+    "padding:2px 7px", "border-radius:4px", "font:12px/1.2 system-ui", "cursor:pointer", "flex-shrink:0",
+  ].join(";");
+
+  function readSavedTarget() {
+    try {
+      const raw = window.localStorage.getItem(TARGET_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+      const postId = typeof parsed.postId === "string" && /^[a-z0-9]+$/.test(parsed.postId)
+        ? parsed.postId : "";
+      if (!postId) return null;
+      const rawAnchors = Array.isArray(parsed.anchorIds) ? parsed.anchorIds : [];
+      const anchorIds = [postId];
+      for (const candidate of rawAnchors) {
+        if (typeof candidate === "string" && /^[a-z0-9]+$/.test(candidate) && !anchorIds.includes(candidate)) {
+          anchorIds.push(candidate);
+          if (anchorIds.length >= TARGET_ANCHOR_WINDOW) break;
+        }
+      }
+      const title = typeof parsed.title === "string" ? parsed.title.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+      const savedAt = typeof parsed.savedAt === "string" ? parsed.savedAt : "";
+      return {postId, anchorIds, title, savedAt};
+    } catch {
+      return null;
+    }
+  }
+
+  function writeSavedTarget(target) {
+    try {
+      window.localStorage.setItem(TARGET_STORAGE_KEY, JSON.stringify(target));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearSavedTarget() {
+    try {
+      window.localStorage.removeItem(TARGET_STORAGE_KEY);
+    } catch { /* ignore storage errors */ }
+  }
+
+  function shortLabel(text, maxLen = 48) {
+    const cleaned = (text || "").replace(/\s+/g, " ").trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+
+  function sleepAbortable(ms, signal) {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, {once: true});
+    });
+  }
+
+  async function fetchTextWithAbort(url, parentSignal, timeoutMs) {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        controller.abort();
+      } else {
+        parentSignal.addEventListener("abort", onParentAbort, {once: true});
+      }
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, {credentials: "same-origin", signal: controller.signal});
+      if (!response.ok || [403, 429].includes(response.status)) {
+        return {ok: response.ok, status: response.status, text: ""};
+      }
+      const text = await response.text();
+      return {ok: response.ok, status: response.status, text};
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    }
+  }
 
   function mount(feed) {
     if (document.getElementById(controlId) || !document.body) return;
@@ -64,19 +176,83 @@
     const knownCardIds = new WeakMap();
     const knownPostIndices = new Set();
 
+    let rememberedTarget = readSavedTarget();
+    let enrichController = null;
+    let enrichAction = null;
+
     const control = document.createElement("div");
     control.id = controlId;
     control.style.cssText = NORMAL_STYLE;
+
+    const mainRow = document.createElement("div");
+    mainRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;";
     const status = document.createElement("span");
     status.setAttribute("role", "status");
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;align-items:center;gap:8px;flex-shrink:0;";
+
     const save = document.createElement("button");
+    save.type = "button";
     save.textContent = "Save captured Reddit posts";
-    save.style.cssText = [
-      "color:#172122", "background:#ffffff", "border:none",
-      "padding:6px 10px", "border-radius:4px", "font-weight:600", "cursor:pointer", "flex-shrink:0",
+    save.style.cssText = PRIMARY_BUTTON_STYLE;
+
+    const saveNowBtn = document.createElement("button");
+    saveNowBtn.type = "button";
+    saveNowBtn.textContent = "Save now";
+    saveNowBtn.style.cssText = PRIMARY_BUTTON_STYLE;
+    saveNowBtn.style.display = "none";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.style.cssText = SECONDARY_BUTTON_STYLE;
+    cancelBtn.style.display = "none";
+
+    actions.append(save, saveNowBtn, cancelBtn);
+    mainRow.append(status, actions);
+
+    const targetRow = document.createElement("div");
+    targetRow.style.cssText = [
+      "display:none", "align-items:center", "justify-content:space-between", "gap:10px",
+      "font:12px/1.3 system-ui", "opacity:0.95", "padding-top:4px",
+      "border-top:1px solid rgba(255,255,255,0.2)",
     ].join(";");
-    control.append(status, save);
+    const targetText = document.createElement("span");
+    const clearTargetBtn = document.createElement("button");
+    clearTargetBtn.type = "button";
+    clearTargetBtn.textContent = "Clear target";
+    clearTargetBtn.style.cssText = SUBTLE_BUTTON_STYLE;
+    targetRow.append(targetText, clearTargetBtn);
+
+    control.append(mainRow, targetRow);
     document.body.append(control);
+
+    function setEnrichButtonsVisible(visible) {
+      saveNowBtn.style.display = visible ? "" : "none";
+      cancelBtn.style.display = visible ? "" : "none";
+      saveNowBtn.disabled = !visible;
+      cancelBtn.disabled = !visible;
+    }
+
+    function requestEnrichAction(action) {
+      if (!busy || !enrichController || enrichAction) return;
+      enrichAction = action;
+      saveNowBtn.disabled = true;
+      cancelBtn.disabled = true;
+      status.textContent = action === "save-now"
+        ? "Stopping recovery and saving captured posts…"
+        : "Cancelling source recovery…";
+      enrichController.abort();
+    }
+
+    saveNowBtn.addEventListener("click", () => requestEnrichAction("save-now"));
+    cancelBtn.addEventListener("click", () => requestEnrichAction("cancel"));
+    clearTargetBtn.addEventListener("click", () => {
+      if (busy) return;
+      clearSavedTarget();
+      rememberedTarget = null;
+      updateStatus();
+    });
 
     function directUrl(value, host) {
       try {
@@ -266,24 +442,75 @@
       return template.content;
     }
 
-    async function enrich(entries) {
-      const recoverableKinds = new Set(["crosspost", "multi_media", "gallery", "video", "gif"]);
-      const needed = entries.filter(entry => recoverableKinds.has(entry.attributes["post-type"]) && !complete(entry));
+    function countIncomplete(entries) {
+      let count = 0;
+      for (const entry of entries) {
+        if (RECOVERABLE_KINDS.has(entry.attributes["post-type"]) && !complete(entry)) {
+          count += 1;
+        }
+      }
+      return count;
+    }
+
+    function checkTargetOverlap(entries, target) {
+      if (!target) return {hasTarget: false, reached: false, matchedId: null, viaAnchor: false};
+      const ids = new Set(entries.map(entry => entry.id));
+      if (ids.has(target.postId)) {
+        return {hasTarget: true, reached: true, matchedId: target.postId, viaAnchor: false};
+      }
+      for (const anchorId of target.anchorIds) {
+        if (ids.has(anchorId)) {
+          return {hasTarget: true, reached: true, matchedId: anchorId, viaAnchor: anchorId !== target.postId};
+        }
+      }
+      return {hasTarget: true, reached: false, matchedId: null, viaAnchor: false};
+    }
+
+    function renderTargetRow(entries) {
+      if (!rememberedTarget) {
+        targetRow.style.display = "none";
+        return {hasTarget: false, reached: false, matchedId: null, viaAnchor: false};
+      }
+      const overlap = checkTargetOverlap(entries, rememberedTarget);
+      const titleSuffix = rememberedTarget.title ? ` (“${shortLabel(rememberedTarget.title)}”)` : "";
+      if (overlap.reached) {
+        targetText.textContent = overlap.viaAnchor
+          ? `✓ Reached last capture via anchor ${overlap.matchedId} (top ${rememberedTarget.postId} not present)`
+          : `✓ Reached last capture target ${rememberedTarget.postId}${titleSuffix}`;
+      } else {
+        targetText.textContent = `Last capture top: ${rememberedTarget.postId}${titleSuffix} — scroll further to overlap`;
+      }
+      targetRow.style.display = "flex";
+      clearTargetBtn.disabled = busy;
+      return overlap;
+    }
+
+    async function enrich(entries, signal) {
+      const needed = entries.filter(entry => RECOVERABLE_KINDS.has(entry.attributes["post-type"]) && !complete(entry));
       let blocked = false;
+      if (needed.length > 0) setEnrichButtonsVisible(true);
       for (const [index, entry] of needed.entries()) {
-        status.textContent = `Recovering post ${index + 1} of ${needed.length}…`;
+        if (signal.aborted) break;
+        const doneSoFar = needed.slice(0, index);
+        const noMediaSoFar = doneSoFar.filter(item => item.attributes["data-no-media"] === "true").length;
+        const recoveredSoFar = doneSoFar.filter(item => complete(item) && item.attributes["data-no-media"] !== "true").length;
+        const incompleteSoFar = needed.filter(item => !complete(item)).length;
+        status.textContent =
+          `Recovering ${index + 1}/${needed.length} ` +
+          `(${recoveredSoFar} recovered, ${noMediaSoFar} empty, ${incompleteSoFar} incomplete)…`;
         const a = entry.attributes;
         const reference = a["post-type"] === "crosspost" ? a["content-href"] : a.permalink;
         const id = postId(reference);
         if (!id) continue;
         try {
-          const response = await fetch(`/comments/${id}/`, {credentials: "same-origin", signal: AbortSignal.timeout(25000)});
+          const response = await fetchTextWithAbort(`/comments/${id}/`, signal, 25000);
+          if (signal.aborted) break;
           if ([403, 429].includes(response.status)) {
             blocked = true;
             break;
           }
           if (!response.ok) continue;
-          const page = await response.text();
+          const page = response.text;
           const card = [...inertHTML(page).querySelectorAll("shreddit-post")].find(
             candidate => candidate.getAttribute("post-id")?.toLowerCase() === `t3_${id}` ||
               postId(candidate.getAttribute("permalink")) === id);
@@ -323,14 +550,17 @@
             }
           }
         } catch (error) {
+          if (signal.aborted) break;
           console.warn("Saved media recovery:", id, error.message);
         } finally {
-          if (index < needed.length - 1) await new Promise(resolve => setTimeout(resolve, 3000 + Math.random() * 3000));
+          if (!signal.aborted && !blocked && index < needed.length - 1) {
+            await sleepAbortable(3000 + Math.random() * 3000, signal);
+          }
         }
       }
       const remaining = needed.filter(entry => !complete(entry)).length;
       const noMedia = needed.filter(entry => entry.attributes["data-no-media"] === "true").length;
-      return {recovered: needed.length - remaining - noMedia, noMedia, remaining, blocked};
+      return {recovered: needed.length - remaining - noMedia, noMedia, remaining, blocked, action: enrichAction};
     }
 
     function parseFeedIndex(value) {
@@ -403,6 +633,8 @@
       };
       for (const name of POST_ATTRIBUTES) {
         if (!card.hasAttribute(name)) continue;
+        // Keep enriched crosspost/media targets instead of reverting to the unrecovered DOM attribute.
+        if (name === "content-href" && entry.attributes["data-resolved-post-type"]) continue;
         const value = card.getAttribute(name);
         // Guard against dehydrated virtualized skeletons overwriting captured metadata with empty strings.
         if (value || !(name in entry.attributes)) {
@@ -539,14 +771,22 @@
       save.disabled = cards.size === 0;
       const entries = orderedEntries();
       const coverage = analyzeCoverage(entries);
+      const incomplete = countIncomplete(entries);
+      const overlap = renderTargetRow(entries);
       if (coverage.warnings.length) {
         control.style.cssText = ALERT_STYLE;
-        status.textContent = `WARNING (${entries.length} posts): ${coverage.warnings.join("; ")}.`;
+        const incNote = incomplete ? `, ${incomplete} incomplete` : "";
+        status.textContent = `WARNING (${entries.length} posts${incNote}): ${coverage.warnings.join("; ")}.`;
       } else {
-        control.style.cssText = NORMAL_STYLE;
-        status.textContent = entries.length
-          ? `${entries.length} posts captured (contiguous from top #0)`
-          : "0 posts captured";
+        control.style.cssText = overlap.reached ? REACHED_STYLE : NORMAL_STYLE;
+        if (!entries.length) {
+          status.textContent = "0 posts captured";
+        } else {
+          const incSummary = incomplete
+            ? `${incomplete} need source recovery`
+            : "all sources ready";
+          status.textContent = `${entries.length} posts captured (contiguous from top #0 · ${incSummary})`;
+        }
       }
     }
 
@@ -665,6 +905,22 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
+    function rememberTopTarget(entries, coverage, capturedAt) {
+      if (!entries.length || !coverage.startsAtTop || coverage.warnings.length > 0) {
+        return;
+      }
+      const top = entries[0];
+      const nextTarget = {
+        postId: top.id,
+        anchorIds: entries.slice(0, TARGET_ANCHOR_WINDOW).map(entry => entry.id),
+        title: (top.attributes["post-title"] || "").replace(/\s+/g, " ").trim().slice(0, 80),
+        savedAt: capturedAt,
+      };
+      if (writeSavedTarget(nextTarget)) {
+        rememberedTarget = nextTarget;
+      }
+    }
+
     save.addEventListener("click", async () => {
       if (busy) return;
       collectVisibleCards();
@@ -679,34 +935,65 @@
         );
         return;
       }
-      if (coverage.warnings.length) {
+      const overlap = checkTargetOverlap(entries, rememberedTarget);
+      const confirmItems = [...coverage.warnings];
+      if (overlap.hasTarget && !overlap.reached) {
+        confirmItems.push(
+          `have not reached remembered last capture target (${rememberedTarget.postId}) — ` +
+          "saving now may open a coverage gap unless older posts were unsaved"
+        );
+      }
+      if (confirmItems.length) {
         const proceed = window.confirm(
           "Capture integrity warning:\n\n" +
-          coverage.warnings.map(item => `- ${item}`).join("\n") +
-          "\n\nThis capture is not a single contiguous block starting from the newest saved post (#0). " +
-          "Save anyway?"
+          confirmItems.map(item => `- ${item}`).join("\n") +
+          "\n\nSave anyway?"
         );
         if (!proceed) return;
       }
       busy = true;
+      enrichAction = null;
+      enrichController = new AbortController();
       save.disabled = true;
+      save.textContent = "Recovering…";
+      clearTargetBtn.disabled = true;
       try {
-        const result = await enrich(entries);
+        const result = await enrich(entries, enrichController.signal);
         mergeRecoveredIntoLive(entries);
+        if (result.action === "cancel") {
+          const liveEntries = orderedEntries();
+          const liveCoverage = analyzeCoverage(liveEntries);
+          const liveOverlap = renderTargetRow(liveEntries);
+          control.style.cssText = liveCoverage.warnings.length
+            ? ALERT_STYLE
+            : (liveOverlap.reached ? REACHED_STYLE : NORMAL_STYLE);
+          status.textContent =
+            `Recovery cancelled (${result.recovered} recovered, ${result.noMedia} confirmed empty kept in memory; ` +
+            `${result.remaining} still incomplete).`;
+          return;
+        }
         exportEntries(entries, coverage, capturedAt);
-        const summary = `${entries.length} posts saved. ${result.recovered} sources recovered, ` +
+        rememberTopTarget(entries, coverage, capturedAt);
+        const liveOverlap = renderTargetRow(orderedEntries());
+        const earlyNote = result.action === "save-now" ? "Saved early: " : "";
+        const summary = `${earlyNote}${entries.length} posts saved. ${result.recovered} sources recovered, ` +
           `${result.noMedia} confirmed empty, ${result.remaining} still unresolved.` +
           `${result.blocked ? " Reddit stopped recovery." : ""}`;
         if (coverage.warnings.length) {
           control.style.cssText = ALERT_STYLE;
           status.textContent = `WARNING: Saved with coverage issues — ${summary}`;
         } else {
-          control.style.cssText = NORMAL_STYLE;
+          control.style.cssText = liveOverlap.reached ? REACHED_STYLE : NORMAL_STYLE;
           status.textContent = summary;
         }
       } finally {
         busy = false;
+        enrichController = null;
+        enrichAction = null;
+        setEnrichButtonsVisible(false);
+        save.textContent = "Save captured Reddit posts";
         save.disabled = cards.size === 0;
+        clearTargetBtn.disabled = false;
       }
     });
   }
