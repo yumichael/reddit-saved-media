@@ -114,6 +114,21 @@ sys.exit(1)
 """
 
 
+OSASCRIPT_STUB = f"""#!{sys.executable}
+import json, os, sys
+
+args = sys.argv[1:]
+script = sys.stdin.read()
+log_path = os.environ.get("STUB_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"tool": "osascript", "args": args, "script": script}}) + "\\n")
+if os.environ.get("STUB_OSASCRIPT_FAIL") == "1":
+    print("osascript: simulated notification failure", file=sys.stderr)
+    sys.exit(1)
+"""
+
+
 def _python_bin_dir(tmp_path):
     """Return a directory containing a python3 executable matching sys.executable."""
     exe = Path(sys.executable)
@@ -155,6 +170,7 @@ def stub_tools(tmp_path):
         ("gallery-dl", GALLERY_DL_STUB),
         ("yt-dlp", YT_DLP_STUB),
         ("ffmpeg", FFMPEG_STUB),
+        ("osascript", OSASCRIPT_STUB),
     ):
         script = bin_dir / name
         script.write_text(body, encoding="utf-8")

@@ -338,3 +338,254 @@ def test_backup_refuses_to_drop_missing_organize_toml_and_rotates_validated_copy
     assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
     assert backup.read_manifest(workspace["backup"] / backup.PREVIOUS) == first_manifest
     assert backup.read_manifest(workspace["backup"] / backup.LATEST) is not None
+
+
+def _osascript_calls(stub_tools):
+    return [c for c in stub_tools["calls"]() if c["tool"] == "osascript"]
+
+
+def test_schedule_notifications_cover_completion_gaps_rate_limits_errors_and_opt_out(workspace, stub_tools):
+    cmd = [
+        SCHEDULE_SCRIPT,
+        "--interval", "0",
+        "--inbox", workspace["inbox"],
+        "--state", workspace["state"],
+        "--queue", workspace["queue"],
+        "--mapping", workspace["mapping"],
+    ]
+
+    # 1. Capture completion sends one Notification Center alert via argv (not string interpolation).
+    cap1 = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    cap1.write_text(
+        make_capture_json([make_post_data("p5", feed_index=0)], captured_at="2026-12-24T12:00:00Z"),
+        encoding="utf-8",
+    )
+    res1 = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 1
+    assert notices[0]["args"] == ["-", "Reddit Saved Media", "Captures processed", "Processed 1 capture (1 queued)."]
+    assert "on run argv" in notices[0]["script"]
+
+    # 2. Idle runs stay silent.
+    res_idle = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_idle.returncode == 0
+    assert len(_osascript_calls(stub_tools)) == 1
+
+    # 3. --no-notify suppresses notifications completely even when a capture runs.
+    cap_quiet = workspace["inbox"] / "reddit-saved-2026-12-24T12-30-00-000Z.json"
+    cap_quiet.write_text(
+        make_capture_json(
+            [make_post_data("p4", feed_index=0), make_post_data("p5", feed_index=1)],
+            captured_at="2026-12-24T12:30:00Z",
+        ),
+        encoding="utf-8",
+    )
+    res_quiet = subprocess.run([*cmd, "--no-notify"], env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_quiet.returncode == 0, res_quiet.stdout + res_quiet.stderr
+    assert len(_osascript_calls(stub_tools)) == 1
+
+    # 4. Opening a coverage gap alerts prominently; closing it mentions the closed gap.
+    cap_gap = workspace["inbox"] / "reddit-saved-2026-12-24T13-00-00-000Z.json"
+    cap_gap.write_text(
+        make_capture_json(
+            [make_post_data("p0", feed_index=0), make_post_data("p2", feed_index=1)],
+            captured_at="2026-12-24T13:00:00Z",
+        ),
+        encoding="utf-8",
+    )
+    res_gap = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_gap.returncode == 0, res_gap.stdout + res_gap.stderr
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 2
+    assert notices[-1]["args"][2] == "Coverage gap detected"
+    assert "1 coverage gap open" in notices[-1]["args"][3]
+
+    cap_bridge = workspace["inbox"] / "reddit-saved-2026-12-24T14-00-00-000Z.json"
+    cap_bridge.write_text(
+        make_capture_json(
+            [
+                make_post_data("p2", feed_index=1),
+                make_post_data("p3", feed_index=2),
+                make_post_data("p4", feed_index=3),
+            ],
+            captured_at="2026-12-24T14:00:00Z",
+        ),
+        encoding="utf-8",
+    )
+    res_bridge = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_bridge.returncode == 0, res_bridge.stdout + res_bridge.stderr
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 3
+    assert notices[-1]["args"][2] == "Captures processed"
+    assert "Closed 1 coverage gap." in notices[-1]["args"][3]
+
+    # 5. Rate limit notifies once when triggered, then stays silent while cooldown remains active.
+    cap_429 = workspace["inbox"] / "reddit-saved-2026-12-24T15-00-00-000Z.json"
+    cap_429.write_text(
+        make_capture_json(
+            [make_post_data("p9", feed_index=0), make_post_data("p0", feed_index=1)],
+            captured_at="2026-12-24T15:00:00Z",
+        ),
+        encoding="utf-8",
+    )
+    env_429 = stub_tools["env"](STUB_429_URLS="https://i.redd.it/p9.png")
+    res_429 = subprocess.run(cmd, env=env_429, capture_output=True, text=True)
+    assert res_429.returncode == 75, res_429.stdout + res_429.stderr
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 4
+    assert notices[-1]["args"][2] == "Rate limited"
+    assert "Paused downloads until" in notices[-1]["args"][3]
+
+    # Next tick during active backoff stays silent.
+    res_cooldown = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_cooldown.returncode == 75
+    assert len(_osascript_calls(stub_tools)) == 4
+    (workspace["state"] / "backoff-until").unlink()
+
+    # 6. Notification tool failure is logged but never breaks the scheduler exit code.
+    res_osascript_fail = subprocess.run(
+        cmd,
+        env=stub_tools["env"](STUB_OSASCRIPT_FAIL="1"),
+        capture_output=True,
+        text=True,
+    )
+    assert res_osascript_fail.returncode == 0, res_osascript_fail.stdout + res_osascript_fail.stderr
+    assert "Could not send macOS notification: osascript: simulated notification failure" in res_osascript_fail.stdout
+    assert len(_osascript_calls(stub_tools)) == 5
+
+    # 7. Backup failure notifies with Backup failed.
+    workspace["mapping"].unlink()
+    res_backup_err = subprocess.run(cmd, env=stub_tools["env"](), capture_output=True, text=True)
+    assert res_backup_err.returncode == 1
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 6
+    assert notices[-1]["args"][2] == "Backup failed"
+    assert "State backup failed" in notices[-1]["args"][3]
+
+    # 8. Unmounted queue parent notifies with Run failed.
+    cap_err = workspace["inbox"] / "reddit-saved-2026-12-24T16-00-00-000Z.json"
+    cap_err.write_text(make_capture_json([make_post_data("p10", feed_index=0)]), encoding="utf-8")
+    unmounted_queue = workspace["tmp"] / "missing-mount" / "Media Queue"
+    res_unmounted = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--interval", "0",
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", unmounted_queue,
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](),
+        capture_output=True,
+        text=True,
+    )
+    assert res_unmounted.returncode == 1
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 7
+    assert notices[-1]["args"][2] == "Run failed"
+    assert "Queue parent folder is unavailable" in notices[-1]["args"][3]
+
+
+def test_build_notification_unit_cases():
+    sched_mod = load_script("reddit-saved-schedule")
+    RunOutcome = sched_mod.RunOutcome
+
+    assert sched_mod.build_notification(RunOutcome()) is None
+    assert sched_mod.build_notification(RunOutcome(status=75)) is None
+
+    assert sched_mod.build_notification(RunOutcome(processed_captures=2, downloaded=5, deferred_batch=True, status=75)) == (
+        "Batch complete",
+        "Processed 2 captures (5 queued); remaining work deferred to next run.",
+    )
+    assert sched_mod.build_notification(RunOutcome(processed_captures=1, downloaded=2, needs_review=True, status=3)) == (
+        "Needs review",
+        "Processed 1 capture (2 queued); some items need review. Check run.log or reddit-saved-status.",
+    )
+    assert sched_mod.build_notification(RunOutcome(downloaded=3, retried_downloads=3)) == (
+        "Retries completed",
+        "Queued 3 retried items.",
+    )
+    assert sched_mod.build_notification(RunOutcome(downloaded=2)) == (
+        "Downloads queued",
+        "Queued 2 items.",
+    )
+    # Earlier capture needing review is preserved when a later capture hits a rate limit.
+    rl_sub, rl_msg = sched_mod.build_notification(
+        RunOutcome(status=75, processed_captures=1, downloaded=2, needs_review=True, rate_limited=True, backoff_until=10**20)
+    )
+    assert rl_sub == "Rate limited"
+    assert rl_msg == "Paused downloads for 2 hours (Processed 1 capture (2 queued)). Some items need review."
+    # Gap opened by an earlier capture and closed by a later capture in the same run does not report an open gap.
+    assert sched_mod.build_notification(
+        RunOutcome(processed_captures=2, downloaded=4, opened_gaps=1, closed_gaps=1, open_gaps=0)
+    ) == (
+        "Captures processed",
+        "Processed 2 captures (4 queued). Closed 1 coverage gap.",
+    )
+    # Overflowing backoff_until timestamp falls back cleanly to generic 2-hour wording.
+    subtitle, message = sched_mod.build_notification(
+        RunOutcome(status=75, rate_limited=True, backoff_until=10**20)
+    )
+    assert subtitle == "Rate limited"
+    assert message == "Paused downloads for 2 hours."
+
+    # Whitespace/newlines are flattened and long messages are truncated with an ellipsis.
+    cleaned = sched_mod._clean_notification_text('Line 1\n"quoted"\t' + ("x" * 300), max_len=30)
+    assert "\n" not in cleaned
+    assert len(cleaned) <= 30
+    assert cleaned.endswith("…")
+
+
+def test_schedule_notifications_partial_retryable_failure_and_process_oserror(workspace, stub_tools, monkeypatch):
+    # Partial progress followed by a retryable failure before exhausting batch budget alerts as Batch complete, not Retries completed.
+    cap = workspace["inbox"] / "reddit-saved-2026-12-24T17-00-00-000Z.json"
+    cap.write_text(
+        make_capture_json([
+            make_post_data("good1", feed_index=0),
+            make_post_data("flaky1", feed_index=1),
+        ]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--interval", "0",
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](STUB_FAIL_URLS="https://i.redd.it/flaky1.png"),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 75, res.stdout + res.stderr
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 1
+    assert notices[0]["args"][2:] == ["Batch complete", "Queued 1 item; remaining work deferred to next run."]
+
+    # Unhandled OSError from process() logs and still sends a Run failed notification.
+    sched_mod = load_script("reddit-saved-schedule")
+    sent = []
+
+    def boom(*_args, **_kwargs):
+        raise PermissionError("downloader not executable")
+
+    monkeypatch.setattr(sched_mod, "process", boom)
+    monkeypatch.setattr(sched_mod, "send_notification", lambda subtitle, message, **kw: sent.append((subtitle, message)) or True)
+    monkeypatch.setattr(
+        sched_mod.sys,
+        "argv",
+        [
+            "reddit-saved-schedule",
+            "--inbox", str(workspace["inbox"]),
+            "--state", str(workspace["state"]),
+            "--queue", str(workspace["queue"]),
+            "--mapping", str(workspace["mapping"]),
+        ],
+    )
+    assert sched_mod.main() == 1
+    assert len(sent) == 1
+    assert sent[0][0] == "Run failed"
+    assert "downloader not executable" in sent[0][1]
