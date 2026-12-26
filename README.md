@@ -16,7 +16,7 @@ The personal inbox, queue, and organizer mapping live under your existing `~/gdr
 ./install
 ```
 
-The installer copies the runtime scripts to `~/Library/Application Support/Reddit Saved Media/bin`, persists the configured paths in `paths.json`, renders the LaunchAgent template, and loads it for your macOS account. The job checks the inbox at :15 past each hour and on load. Rerun the installer to update the scripts while preserving the download archive. Use `./install --inbox PATH --queue PATH --mapping PATH` for different locations. Custom parent directories must exist. The installer creates a blank personal mapping if one is missing. The `--no-load` option installs the files without starting the agent.
+The installer copies the runtime scripts to `~/Library/Application Support/Reddit Saved Media/bin`, persists the configured paths in `paths.json`, renders the LaunchAgent template, and loads it for your macOS account. The job checks the inbox at :15 past each hour and on load. Rerun the installer to update the scripts while preserving the download archive. Use `./install --inbox PATH --queue PATH --mapping PATH` for different locations. Custom parent directories must exist. The installer creates a blank personal mapping if one is missing. The `--no-load` option installs the files without starting the agent, and `--no-notify` disables macOS Notification Center alerts from the scheduled agent.
 
 ## Capture your Saved list
 
@@ -115,7 +115,7 @@ All mutating subcommands acquire `run.lock` non-blocking (exiting with status `7
 
 ## Logs and local state
 
-The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log` (rotated to `run.log.1` above 5 MB). Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. Posts are downloaded from oldest-saved to newest-saved, regardless of media type, with gallery and mixed-media items in their original order. A retryable interruption or a batch with more work exits with status 75. A Reddit throttle response starts a cooldown before the next request.
+The LaunchAgent appends to `~/Library/Application Support/Reddit Saved Media/run.log` (rotated to `run.log.1` above 5 MB) and sends a consolidated macOS Notification Center alert via `osascript` when a run completes captures or retries, triggers a Reddit rate limit, leaves or opens coverage gaps, needs review, or encounters a run/backup failure (idle runs and repeated active-cooldown ticks stay silent). Pass `--no-notify` to `reddit-saved-schedule` (or `./install --no-notify`) to opt out. Each invocation attempts up to 100 source items, with a randomized three-to-nine-second interval by default. Posts are downloaded from oldest-saved to newest-saved, regardless of media type, with gallery and mixed-media items in their original order. A retryable interruption or a batch with more work exits with status 75. A Reddit throttle response starts a cooldown before the next request.
 
 Keep capture JSON files, media, the personal organizer mapping, the SQLite archive, metadata index, logs, state backups, and any local per-post options out of Git.
 

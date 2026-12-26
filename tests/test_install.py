@@ -125,8 +125,27 @@ def test_install_cli_no_load(workspace, stub_tools):
         env=env, capture_output=True, text=True,
     )
     assert res.returncode == 0, res.stderr + res.stdout
-    assert (fake_home / "Library/LaunchAgents/local.reddit-saved-media.plist").is_file()
+    plist_path = fake_home / "Library/LaunchAgents/local.reddit-saved-media.plist"
+    assert plist_path.is_file()
     assert (workspace["state"] / "paths.json").is_file()
+    with plist_path.open("rb") as f:
+        default_def = plistlib.load(f)
+    assert "--no-notify" not in default_def["ProgramArguments"]
+
+    res_quiet = subprocess.run(
+        [
+            INSTALL_SCRIPT, "--no-load", "--no-notify",
+            "--state", workspace["state"],
+            "--inbox", workspace["inbox"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=env, capture_output=True, text=True,
+    )
+    assert res_quiet.returncode == 0, res_quiet.stderr + res_quiet.stdout
+    with plist_path.open("rb") as f:
+        quiet_def = plistlib.load(f)
+    assert "--no-notify" in quiet_def["ProgramArguments"]
 
 
 def test_bootstrap_agent_retries_transient_failure(tmp_path, monkeypatch, capsys):

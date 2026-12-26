@@ -74,19 +74,22 @@ def tool_path():
     return os.pathsep.join(dict.fromkeys(directories))
 
 
-def launch_agent(state, inbox, queue, mapping, path):
+def launch_agent(state, inbox, queue, mapping, path, *, notify=True):
     with (ROOT / "launchd" / f"{LABEL}.plist").open("rb") as template:
         definition = plistlib.load(template)
-    definition["ProgramArguments"] = [
+    program_args = [
         str(state / "bin/reddit-saved-schedule"),
         "--state", str(state), "--inbox", str(inbox), "--queue", str(queue), "--mapping", str(mapping),
     ]
+    if not notify:
+        program_args.append("--no-notify")
+    definition["ProgramArguments"] = program_args
     definition["EnvironmentVariables"] = {"PATH": path}
     definition["StandardOutPath"] = definition["StandardErrorPath"] = str(state / "run.log")
     return plistlib.dumps(definition)
 
 
-def install(state, inbox, queue, launchagents, load=True, mapping=None):
+def install(state, inbox, queue, launchagents, load=True, mapping=None, *, notify=True):
     path = tool_path()
     mapping = mapping if mapping is not None else inbox.parent / DEFAULT_MAPPING.name
     for parent in {inbox.parent, queue.parent, mapping.parent}:
@@ -112,7 +115,7 @@ def install(state, inbox, queue, launchagents, load=True, mapping=None):
             except BlockingIOError as error:
                 raise OSError("A download run is active. Retry the installer after it exits.") from error
 
-        definition = launch_agent(state, inbox, queue, mapping, path)
+        definition = launch_agent(state, inbox, queue, mapping, path, notify=notify)
         with tempfile.NamedTemporaryFile(suffix=".plist") as test:
             test.write(definition)
             test.flush()
@@ -158,6 +161,7 @@ def main():
     parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
     parser.add_argument("--mapping", type=Path, help="personal TOML file; defaults to the inbox's parent")
     parser.add_argument("--no-load", action="store_true", help="install files for loading later")
+    parser.add_argument("--no-notify", action="store_true", help="disable macOS Notification Center alerts from the agent")
     args = parser.parse_args()
     if sys.platform != "darwin" or sys.version_info < (3, 11):
         parser.error("Installation requires macOS with Python 3.11 or newer.")
@@ -166,7 +170,15 @@ def main():
     state, inbox, queue = (path.expanduser().absolute() for path in (args.state, args.inbox, args.queue))
     mapping = args.mapping.expanduser().absolute() if args.mapping else inbox.parent / DEFAULT_MAPPING.name
     try:
-        plist = install(state, inbox, queue, Path.home() / "Library/LaunchAgents", load=not args.no_load, mapping=mapping)
+        plist = install(
+            state,
+            inbox,
+            queue,
+            Path.home() / "Library/LaunchAgents",
+            load=not args.no_load,
+            mapping=mapping,
+            notify=not args.no_notify,
+        )
     except (OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Installation failed: {error}\n")
     print(f"Capture inbox: {inbox}")

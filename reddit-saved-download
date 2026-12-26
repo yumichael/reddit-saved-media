@@ -612,6 +612,8 @@ def main():
     exhausted = 0
     attempts = 0
     retry = False
+    rate_limited = False
+    backoff_until = None
     with (args.state / "run.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -727,8 +729,10 @@ def main():
                     download_item(post, index, urls, db, staging, queue, post["post_id"] in picture_only_ids)
                     downloaded += 1
                 except RateLimited as error:
-                    atomic_write(backoff, f"{int(time.time() + 7200)}\n", 0o600)
+                    backoff_until = int(time.time() + 7200)
+                    atomic_write(backoff, f"{backoff_until}\n", 0o600)
                     note(f"{error}. Pausing downloads for at least two hours.")
+                    rate_limited = True
                     retry = True
                     break
                 except PublishError as error:
@@ -766,7 +770,19 @@ def main():
         finally:
             db.close()
     if args.summary_json is not None:
-        atomic_write(args.summary_json, json.dumps({"attempts": attempts}) + "\n", 0o600)
+        atomic_write(
+            args.summary_json,
+            json.dumps({
+                "attempts": attempts,
+                "downloaded": downloaded,
+                "failed": failed,
+                "exhausted": exhausted,
+                "rate_limited": rate_limited,
+                "backoff_until": backoff_until,
+                "publish_failed": publish_failed,
+            }) + "\n",
+            0o600,
+        )
     note(f"{downloaded} queued, {archived} archived, {failed} download errors, {exhausted} items out of retries")
     if publish_failed:
         return 1
