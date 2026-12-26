@@ -63,7 +63,7 @@ flowchart TD
 
 - **Signed-in browser tab:** `reddit-saved-capture.js` runs directly in Tampermonkey/Userscripts or Chrome DevTools Snippets on Reddit's Saved page, captures virtualized cards, performs paced `/comments/<id>/` lookups for incomplete recoverable cards (`crosspost`, `multi_media`, `gallery`, `video`, `gif`), and exports Capture Contract v1 JSON.
 - **Installed LaunchAgent runtime (`state/bin/`):** `./install` copies the scheduled runtime bundle (`SCRIPTS` in [install](install)) into the selected state directory's `bin/` subfolder (by default, `~/Library/Application Support/Reddit Saved Media/bin`), persists `state/paths.json`, and loads `local.reddit-saved-media`. The LaunchAgent runs `reddit-saved-schedule` hourly and on load, which drives `reddit-saved-download`, updates coverage, exports metadata, syncs `organize.toml`, updates backups, and sends macOS notifications.
-- **Checkout-run manual CLIs:** `reddit-saved-organize`, `reddit-saved-status`, and `reddit-saved-restore` run directly from the repository checkout against the same `state/` directory and `paths.json`.
+- **Checkout-run manual CLIs:** `reddit-saved-organize`, `reddit-saved-status`, and `reddit-saved-restore` run directly from the repository checkout. They default to the standard state directory independently of the LaunchAgent. For a custom installation, pass the same `--state PATH` to target the installed archive and its `paths.json`.
 
 ### State Ownership
 
@@ -104,7 +104,9 @@ Users routinely rename, sort, and delete files after downloading them; treating 
 
 ### Download Ordering, Retries, and Rate-Limit Cooldown
 
-`reddit-saved-schedule` processes pending `reddit-saved-*.json` captures oldest-first, and `reddit-saved-download` downloads posts within each capture oldest-saved to newest-saved while preserving `1..N` order for gallery and mixed-media items. Processing oldest-first makes Finder creation dates reflect save order for normal captures (later retries and historical backfills reflect their actual download time).
+`reddit-saved-schedule` processes pending `reddit-saved-*.json` captures in lexicographic filename order. The browser collector embeds a UTC timestamp in each filename so captures sort oldest-first. Renaming captures can change that order.
+
+`reddit-saved-download` downloads posts within each capture oldest-saved to newest-saved while preserving `1..N` order for gallery and mixed-media items. Processing oldest-first makes Finder creation dates reflect save order for normal captures (later retries and historical backfills reflect their actual download time).
 
 Retryable failures temporarily hold newer captures behind the unfinished capture. The three-attempt limit prevents a broken URL from blocking the queue indefinitely. Exhausted items remain visible and can be retried from cached `resolved_sources` independently of the original capture and its coverage history. A shared two-hour cooldown prevents successive runs from repeating requests while Reddit is throttling downloads.
 
@@ -150,9 +152,9 @@ The status command preserves unrelated entries and standalone comments in `pictu
 
 ### Recoverable Queue Filenames Within APFS Limits
 
-Queue filenames pack seven space-free metadata fields (subreddit, author, post date, post ID, item index, download date, and media technical summary) before the title and lowercase extension, NFC-normalized and capped at 210 UTF-8 bytes on grapheme-cluster boundaries.
+Queue filenames pack seven space-free metadata fields (subreddit, author, post date, post ID, item index, download date, and media technical summary) before the title and lowercase extension, NFC-normalized and capped at 210 UTF-8 bytes, with best-effort preservation of grapheme clusters during title truncation.
 
-Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes and cloud-sync suffixes without splitting Unicode clusters. Encoding identity directly in the filename also makes `reddit-saved-restore rebuild` possible if both local state and backups are lost—which creates a strict coupling between filename generation and restore parsing.
+Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes and cloud-sync suffixes. Encoding identity directly in the filename also makes `reddit-saved-restore rebuild` possible if both local state and backups are lost—which creates a strict coupling between filename generation and restore parsing.
 
 ### Reddit Platform and Media-Host Constraints
 
