@@ -127,14 +127,25 @@ def _reserve_backup_slot(path):
         return Path(slot.name)
 
 
+def _dest_collision_key(path):
+    parent = str(path.parent.resolve())
+    name = path.name
+    if sys.platform == "darwin":
+        return parent.casefold(), name.casefold()
+    return parent, name
+
+
 def _check_unique_destinations(plan, state=None):
     seen = {}
     locked = set()
     if state is not None:
         resolved_state = state.resolve()
-        locked = {resolved_state / "run.lock", resolved_state / "schedule.lock"}
+        locked = {
+            _dest_collision_key(resolved_state / "run.lock"),
+            _dest_collision_key(resolved_state / "schedule.lock"),
+        }
     for label, _, dest, _ in plan:
-        key = dest.parent.resolve() / dest.name
+        key = _dest_collision_key(dest)
         if key in locked:
             raise ValueError(f"Restore destination for {label} cannot overwrite state lock file: {dest}")
         if key in seen:
@@ -515,7 +526,7 @@ def _cmd_restore_backup(args):
     zip_path, mapping, local_paths = _resolve_backup_targets(args, state)
     launchagents = args.launchagents.expanduser().absolute()
 
-    with tempfile.TemporaryDirectory(prefix="reddit-restore-stage-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="reddit-restore-stage-", ignore_cleanup_errors=True) as tmp:
         staging = Path(tmp)
         manifest, summary = _extract_and_verify_backup(zip_path, staging)
 
@@ -959,7 +970,7 @@ def _cmd_rebuild(args):
         if not records:
             print("No Reddit Saved Media files matched in the scanned directories; aborting rebuild.", file=sys.stderr)
             return 1
-        with tempfile.TemporaryDirectory(prefix="reddit-rebuild-stage-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="reddit-rebuild-stage-", ignore_cleanup_errors=True) as tmp:
             staged_db, staged_index = _build_rebuilt_archive(Path(tmp), records, loaded_captures)
             plan = [
                 ("archive.sqlite3", staged_db, target_archive, 0o600),
