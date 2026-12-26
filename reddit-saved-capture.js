@@ -23,7 +23,7 @@
   }
   const savedUser = savedMatch[1].toLowerCase();
   const TARGET_STORAGE_KEY = `local.reddit-saved-media.last-saved-top:v1:${savedUser}`;
-  const TARGET_ANCHOR_WINDOW = 5;
+  const TARGET_ANCHOR_WINDOW = 10;
   const RECOVERABLE_KINDS = new Set(["crosspost", "multi_media", "gallery", "video", "gif"]);
 
   const controlId = "local-saved-post-capture";
@@ -454,16 +454,42 @@
 
     function checkTargetOverlap(entries, target) {
       if (!target) return {hasTarget: false, reached: false, matchedId: null, viaAnchor: false};
-      const ids = new Set(entries.map(entry => entry.id));
-      if (ids.has(target.postId)) {
-        return {hasTarget: true, reached: true, matchedId: target.postId, viaAnchor: false};
+      const positions = new Map(entries.map((entry, idx) => [entry.id, idx]));
+      const anchors = target.anchorIds;
+      // Match reddit_saved_capture.py: a 1-post baseline confirms on that post;
+      // multi-post baselines require at least two remembered anchors in recorded order
+      // so a single unsaved-and-re-saved post near the top cannot falsely confirm overlap.
+      if (anchors.length < 2) {
+        if (positions.has(target.postId)) {
+          return {hasTarget: true, reached: true, matchedId: target.postId, viaAnchor: false};
+        }
+        return {hasTarget: true, reached: false, matchedId: null, viaAnchor: false};
       }
-      for (const anchorId of target.anchorIds) {
-        if (ids.has(anchorId)) {
-          return {hasTarget: true, reached: true, matchedId: anchorId, viaAnchor: anchorId !== target.postId};
+      const matched = [];
+      for (const [anchorIdx, anchorId] of anchors.entries()) {
+        if (positions.has(anchorId)) matched.push([anchorIdx, positions.get(anchorId), anchorId]);
+      }
+      let bestPair = null;
+      for (let i = 0; i < matched.length; i += 1) {
+        const [ai1, pos1, id1] = matched[i];
+        for (let j = i + 1; j < matched.length; j += 1) {
+          const [ai2, pos2] = matched[j];
+          if (ai1 < ai2 && pos1 < pos2) {
+            if (!bestPair || pos2 < bestPair.pos2) {
+              bestPair = {id1, pos2};
+            }
+          }
         }
       }
-      return {hasTarget: true, reached: false, matchedId: null, viaAnchor: false};
+      if (!bestPair) {
+        return {hasTarget: true, reached: false, matchedId: null, viaAnchor: false};
+      }
+      return {
+        hasTarget: true,
+        reached: true,
+        matchedId: bestPair.id1,
+        viaAnchor: bestPair.id1 !== target.postId,
+      };
     }
 
     function renderTargetRow(entries) {
@@ -488,16 +514,17 @@
     async function enrich(entries, signal) {
       const needed = entries.filter(entry => RECOVERABLE_KINDS.has(entry.attributes["post-type"]) && !complete(entry));
       let blocked = false;
+      function updateEnrichProgress(label) {
+        const noMediaSoFar = needed.filter(item => item.attributes["data-no-media"] === "true").length;
+        const incompleteSoFar = needed.filter(item => !complete(item)).length;
+        const recoveredSoFar = needed.length - incompleteSoFar - noMediaSoFar;
+        status.textContent =
+          `${label} (${recoveredSoFar} recovered, ${noMediaSoFar} empty, ${incompleteSoFar} incomplete)…`;
+      }
       if (needed.length > 0) setEnrichButtonsVisible(true);
       for (const [index, entry] of needed.entries()) {
         if (signal.aborted) break;
-        const doneSoFar = needed.slice(0, index);
-        const noMediaSoFar = doneSoFar.filter(item => item.attributes["data-no-media"] === "true").length;
-        const recoveredSoFar = doneSoFar.filter(item => complete(item) && item.attributes["data-no-media"] !== "true").length;
-        const incompleteSoFar = needed.filter(item => !complete(item)).length;
-        status.textContent =
-          `Recovering ${index + 1}/${needed.length} ` +
-          `(${recoveredSoFar} recovered, ${noMediaSoFar} empty, ${incompleteSoFar} incomplete)…`;
+        updateEnrichProgress(`Recovering ${index + 1}/${needed.length}`);
         const a = entry.attributes;
         const reference = a["post-type"] === "crosspost" ? a["content-href"] : a.permalink;
         const id = postId(reference);
@@ -554,6 +581,7 @@
           console.warn("Saved media recovery:", id, error.message);
         } finally {
           if (!signal.aborted && !blocked && index < needed.length - 1) {
+            updateEnrichProgress(`Pausing before ${index + 2}/${needed.length}`);
             await sleepAbortable(3000 + Math.random() * 3000, signal);
           }
         }
@@ -782,10 +810,7 @@
         if (!entries.length) {
           status.textContent = "0 posts captured";
         } else {
-          const incSummary = incomplete
-            ? `${incomplete} need source recovery`
-            : "all sources ready";
-          status.textContent = `${entries.length} posts captured (contiguous from top #0 · ${incSummary})`;
+          status.textContent = `${entries.length} posts captured (contiguous from top #0 · ${incomplete} need source recovery)`;
         }
       }
     }
@@ -812,7 +837,7 @@
     });
     observer.observe(feed, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ["feedindex", "permalink", "post-id", "src", "pages"],
+      attributeFilter: ["feedindex", "permalink", "post-id", "src", "pages", "content-href", "post-type"],
     });
     collectVisibleCards();
 

@@ -17,7 +17,7 @@ CAPTURE_JS = REPO_ROOT / "reddit-saved-capture.js"
 pytestmark = pytest.mark.skipif(not JSC.is_file(), reason="macOS JavaScriptCore (jsc) is unavailable")
 
 
-def test_capture_js_syntax():
+def test_capture_js_syntax_and_shared_constants():
     res = subprocess.run(
         [JSC, "-e", f"checkSyntax({json.dumps(str(CAPTURE_JS))}); print('ok')"],
         capture_output=True,
@@ -25,6 +25,10 @@ def test_capture_js_syntax():
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert res.stdout.strip() == "ok"
+
+    # Ensure browser HUD anchor window stays aligned with reddit_saved_capture.ANCHOR_WINDOW_SIZE.
+    js_text = CAPTURE_JS.read_text(encoding="utf-8")
+    assert f"const TARGET_ANCHOR_WINDOW = {capture_mod.ANCHOR_WINDOW_SIZE};" in js_text
 
 
 HARNESS_JS = r"""
@@ -187,9 +191,10 @@ const feed = new FakeElement("shreddit-feed");
 body.append(feed);
 
 let activeObserverCb = null;
+let activeObserverOpts = null;
 class FakeMutationObserver {
   constructor(cb) { this.cb = cb; }
-  observe() { activeObserverCb = this.cb; }
+  observe(_target, opts) { activeObserverCb = this.cb; activeObserverOpts = opts; }
   disconnect() {}
 }
 globalThis.MutationObserver = FakeMutationObserver;
@@ -222,7 +227,7 @@ function makePostCard(attrs) {
 const targetKey = "local.reddit-saved-media.last-saved-top:v1:testuser";
 storageMap.set(targetKey, JSON.stringify({
   postId: "oldtop",
-  anchorIds: ["oldtop", "anchor2"],
+  anchorIds: ["oldtop", "anchor2", "anchor3"],
   title: "Old Top Post",
   savedAt: "2026-12-20T00:00:00.000Z",
 }));
@@ -336,7 +341,9 @@ function assert(cond, msg) {
   if (!cond) throw new Error("ASSERTION FAILED: " + msg);
 }
 
-// 1. Live incomplete count & unreached scroll target.
+// 1. Live incomplete count, observer attribute filter, & unreached scroll target.
+assert(activeObserverOpts.attributeFilter.includes("content-href"), "observer tracks content-href");
+assert(activeObserverOpts.attributeFilter.includes("post-type"), "observer tracks post-type");
 assert(statusEl.textContent.includes("3 posts captured"), "initial post count: " + statusEl.textContent);
 assert(statusEl.textContent.includes("2 need source recovery"), "initial incomplete count: " + statusEl.textContent);
 assert(targetEl.textContent.includes("Last capture top: oldtop"), "unreached target text: " + targetEl.textContent);
@@ -348,8 +355,8 @@ saveBtn.click();
 assert(confirms.length === 1 && confirms[0].includes("oldtop"), "confirm warned about unreached target");
 assert(fetchLog.length === 0, "no fetch when confirm declined");
 
-// 3. Scrolling past anchor2 (even when oldtop was unsaved!) marks target reached in green.
-const anchorCard = makePostCard({
+// 3. A single surviving anchor (e.g. re-saved post) does NOT confirm overlap; two ordered anchors DO.
+const anchor2Card = makePostCard({
   "post-id": "t3_anchor2",
   "permalink": "/r/origami/comments/anchor2/anchor_two/",
   "post-title": "Anchor Two",
@@ -360,12 +367,34 @@ const anchorCard = makePostCard({
   "author": "dave",
   "created-timestamp": "2026-12-25T07:00:00Z",
 });
-feed.append(anchorCard);
-activeObserverCb([{type: "childList", target: feed, addedNodes: [anchorCard], removedNodes: []}]);
-assert(targetEl.textContent.includes("Reached last capture via anchor anchor2"), "anchor overlap text: " + targetEl.textContent);
-assert(control.style.cssText.includes("#14532d"), "green style after reaching target");
+feed.append(anchor2Card);
+activeObserverCb([{type: "childList", target: feed, addedNodes: [anchor2Card], removedNodes: []}]);
+assert(control.style.cssText.includes("#172122"), "single anchor must not turn HUD green");
+assert(targetEl.textContent.includes("scroll further to overlap"), "single anchor still unreached: " + targetEl.textContent);
 
-// 4. Start Save -> orig1 recovers -> Cancel aborts sleep/orig2, keeps orig1 in memory, exports nothing.
+const anchor3Card = makePostCard({
+  "post-id": "t3_anchor3",
+  "permalink": "/r/origami/comments/anchor3/anchor_three/",
+  "post-title": "Anchor Three",
+  "subreddit-prefixed-name": "r/origami",
+  "post-type": "video",
+  "content-href": "",
+  "feedindex": "4",
+  "author": "erin",
+  "created-timestamp": "2026-12-25T06:00:00Z",
+});
+feed.append(anchor3Card);
+activeObserverCb([{type: "childList", target: feed, addedNodes: [anchor3Card], removedNodes: []}]);
+assert(targetEl.textContent.includes("Reached last capture via anchor anchor2"), "two-anchor overlap text: " + targetEl.textContent);
+assert(control.style.cssText.includes("#14532d"), "green style after two ordered anchors");
+assert(statusEl.textContent.includes("3 need source recovery"), "incomplete video counted: " + statusEl.textContent);
+
+// Hydrating anchor3's content-href in place updates the live incomplete count immediately.
+anchor3Card.setAttribute("content-href", "https://v.redd.it/abc123");
+activeObserverCb([{type: "attributes", target: anchor3Card, attributeName: "content-href"}]);
+assert(statusEl.textContent.includes("2 need source recovery"), "hydrated content-href reduced count: " + statusEl.textContent);
+
+// 4. Start Save -> orig1 recovers -> live progress refreshes BEFORE sleep -> Cancel aborts sleep/orig2.
 async function runAsyncChecks() {
   confirmResult = true;
   saveBtn.click();
@@ -374,6 +403,10 @@ async function runAsyncChecks() {
   assert(saveNowBtn.style.display === "", "Save now visible during enrichment");
   assert(cancelBtn.style.display === "", "Cancel visible during enrichment");
   assert(fetchLog.length === 1 && fetchLog[0] === "/comments/orig1/", "fetched orig1: " + JSON.stringify(fetchLog));
+  assert(
+    statusEl.textContent.includes("Pausing before 2/2 (1 recovered, 0 empty, 1 incomplete)"),
+    "progress refreshed before sleep: " + statusEl.textContent
+  );
 
   cancelBtn.click();
   for (let i = 0; i < 15; i++) await Promise.resolve();
@@ -393,10 +426,10 @@ async function runAsyncChecks() {
   for (let i = 0; i < 15; i++) await Promise.resolve();
   assert(pendingFetchResolvers[0].signal.aborted === true, "Save now aborted in-flight fetch");
   assert(exportedBlobs.length === 1, "Save now exported 1 capture");
-  assert(statusEl.textContent.includes("Saved early: 4 posts saved"), "Save now status: " + statusEl.textContent);
+  assert(statusEl.textContent.includes("Saved early: 5 posts saved"), "Save now status: " + statusEl.textContent);
   const newTarget = JSON.parse(storageMap.get(targetKey));
   assert(newTarget.postId === "newtop", "localStorage updated to newtop: " + JSON.stringify(newTarget));
-  assert(newTarget.anchorIds.join(",") === "newtop,xpost1,xpost2,anchor2", "anchor window saved: " + JSON.stringify(newTarget.anchorIds));
+  assert(newTarget.anchorIds.join(",") === "newtop,xpost1,xpost2,anchor2,anchor3", "anchor window saved: " + JSON.stringify(newTarget.anchorIds));
 
   // 6. Clear target button removes localStorage entry and hides the target row.
   clearTargetBtn.click();
@@ -437,7 +470,7 @@ def test_capture_js_hud_scroll_target_incomplete_counts_and_cancel_save_now(tmp_
 
     loaded = capture_mod.load_capture(cap_path)
     assert loaded.starts_at_top is True
-    assert [p["post_id"] for p in loaded.posts] == ["newtop", "xpost1", "xpost2", "anchor2"]
+    assert [p["post_id"] for p in loaded.posts] == ["newtop", "xpost1", "xpost2", "anchor2", "anchor3"]
     # xpost1 kept its recovered image URL from before Cancel!
     by_id = {p["post_id"]: p for p in loaded.posts}
     assert by_id["xpost1"]["content_url"] == "https://i.redd.it/orig1.png"
