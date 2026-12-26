@@ -119,6 +119,8 @@ def build_notification(outcome):
             message = f"{pause_text}."
         if outcome.open_gaps > 0:
             message = f"{message} {_plural(outcome.open_gaps, 'coverage gap')} open."
+        if outcome.needs_review:
+            message = f"{message} Some items need review."
         return ("Rate limited", message)
 
     if outcome.open_gaps > 0:
@@ -149,7 +151,12 @@ def build_notification(outcome):
         return ("Batch complete", f"{progress}; remaining work deferred to next run.")
 
     if outcome.processed_captures > 0 or outcome.downloaded > 0:
-        subtitle = "Captures processed" if outcome.processed_captures > 0 else "Retries completed"
+        if outcome.processed_captures > 0:
+            subtitle = "Captures processed"
+        elif outcome.retried_downloads > 0:
+            subtitle = "Retries completed"
+        else:
+            subtitle = "Downloads queued"
         parts = [f"{progress}."]
         if outcome.closed_gaps > 0:
             parts.append(f"Closed {_plural(outcome.closed_gaps, 'coverage gap')}.")
@@ -357,14 +364,13 @@ def process(inbox, state, queue, mapping, *, batch_size=DEFAULT_BATCH_SIZE, inte
         if summary["rate_limited"]:
             outcome.rate_limited = True
             outcome.backoff_until = summary["backoff_until"]
-        budget_before = remaining_budget
         remaining_budget = max(0, remaining_budget - attempts)
         if attempts > 0:
             made_requests = True
 
         if result.returncode not in (0, NEEDS_REVIEW):
             if result.returncode == PENDING:
-                if not summary["rate_limited"] and attempts >= budget_before and attempts > 0:
+                if not summary["rate_limited"] and attempts > 0:
                     outcome.deferred_batch = True
             else:
                 outcome.error_message = (
@@ -384,6 +390,8 @@ def process(inbox, state, queue, mapping, *, batch_size=DEFAULT_BATCH_SIZE, inte
                     update = record_capture_coverage(db, capture)
         except BlockingIOError:
             log(f"Deferred coverage update for {snapshot.name} because a downloader or organizer is active.")
+            if outcome.downloaded > 0:
+                outcome.deferred_batch = True
             return PENDING
         except (OSError, sqlite3.Error) as error:
             outcome.error_message = f"Could not update coverage state for {snapshot.name}: {error}"
@@ -431,7 +439,7 @@ def process(inbox, state, queue, mapping, *, batch_size=DEFAULT_BATCH_SIZE, inte
             outcome.backoff_until = summary["backoff_until"]
         if result.returncode not in (0, NEEDS_REVIEW):
             if result.returncode == PENDING:
-                if not summary["rate_limited"] and attempts >= remaining_budget and attempts > 0:
+                if not summary["rate_limited"] and attempts > 0:
                     outcome.deferred_batch = True
             else:
                 outcome.error_message = (
@@ -485,15 +493,20 @@ def main():
         except BlockingIOError:
             return 0
         rotate_log(args.state / "run.log")
-        status = process(
-            inbox,
-            args.state,
-            queue,
-            mapping,
-            batch_size=args.batch_size,
-            interval=args.interval,
-            outcome=outcome,
-        )
+        try:
+            status = process(
+                inbox,
+                args.state,
+                queue,
+                mapping,
+                batch_size=args.batch_size,
+                interval=args.interval,
+                outcome=outcome,
+            )
+        except OSError as error:
+            outcome.error_message = f"Scheduled run failed: {error}"
+            log(outcome.error_message)
+            status = 1
         outcome.status = status
         final_status = status
         if status in (0, PENDING, NEEDS_REVIEW):

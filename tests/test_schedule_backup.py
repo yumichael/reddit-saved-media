@@ -506,6 +506,16 @@ def test_build_notification_unit_cases():
         "Retries completed",
         "Queued 3 retried items.",
     )
+    assert sched_mod.build_notification(RunOutcome(downloaded=2)) == (
+        "Downloads queued",
+        "Queued 2 items.",
+    )
+    # Earlier capture needing review is preserved when a later capture hits a rate limit.
+    rl_sub, rl_msg = sched_mod.build_notification(
+        RunOutcome(status=75, processed_captures=1, downloaded=2, needs_review=True, rate_limited=True, backoff_until=10**20)
+    )
+    assert rl_sub == "Rate limited"
+    assert rl_msg == "Paused downloads for 2 hours (Processed 1 capture (2 queued)). Some items need review."
     # Gap opened by an earlier capture and closed by a later capture in the same run does not report an open gap.
     assert sched_mod.build_notification(
         RunOutcome(processed_captures=2, downloaded=4, opened_gaps=1, closed_gaps=1, open_gaps=0)
@@ -525,3 +535,57 @@ def test_build_notification_unit_cases():
     assert "\n" not in cleaned
     assert len(cleaned) <= 30
     assert cleaned.endswith("…")
+
+
+def test_schedule_notifications_partial_retryable_failure_and_process_oserror(workspace, stub_tools, monkeypatch):
+    # Partial progress followed by a retryable failure before exhausting batch budget alerts as Batch complete, not Retries completed.
+    cap = workspace["inbox"] / "reddit-saved-2026-12-24T17-00-00-000Z.json"
+    cap.write_text(
+        make_capture_json([
+            make_post_data("good1", feed_index=0),
+            make_post_data("flaky1", feed_index=1),
+        ]),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            SCHEDULE_SCRIPT,
+            "--interval", "0",
+            "--inbox", workspace["inbox"],
+            "--state", workspace["state"],
+            "--queue", workspace["queue"],
+            "--mapping", workspace["mapping"],
+        ],
+        env=stub_tools["env"](STUB_FAIL_URLS="https://i.redd.it/flaky1.png"),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 75, res.stdout + res.stderr
+    notices = _osascript_calls(stub_tools)
+    assert len(notices) == 1
+    assert notices[0]["args"][2:] == ["Batch complete", "Queued 1 item; remaining work deferred to next run."]
+
+    # Unhandled OSError from process() logs and still sends a Run failed notification.
+    sched_mod = load_script("reddit-saved-schedule")
+    sent = []
+
+    def boom(*_args, **_kwargs):
+        raise PermissionError("downloader not executable")
+
+    monkeypatch.setattr(sched_mod, "process", boom)
+    monkeypatch.setattr(sched_mod, "send_notification", lambda subtitle, message, **kw: sent.append((subtitle, message)) or True)
+    monkeypatch.setattr(
+        sched_mod.sys,
+        "argv",
+        [
+            "reddit-saved-schedule",
+            "--inbox", str(workspace["inbox"]),
+            "--state", str(workspace["state"]),
+            "--queue", str(workspace["queue"]),
+            "--mapping", str(workspace["mapping"]),
+        ],
+    )
+    assert sched_mod.main() == 1
+    assert len(sent) == 1
+    assert sent[0][0] == "Run failed"
+    assert "downloader not executable" in sent[0][1]
