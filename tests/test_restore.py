@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import sqlite3
 import subprocess
 import sys
@@ -292,7 +293,45 @@ def test_restore_backup_verifies_sha256_respects_force_locks_and_rejects_bad_zip
         env=python_env, capture_output=True, text=True,
     )
     assert res_toml.returncode == 1
-    assert "invalid TOML" in res_toml.stderr
+    assert "Backup organize.toml is invalid" in res_toml.stderr
+
+    # Structurally invalid organize.toml (relative root) is also rejected before modifying targets.
+    rel_toml_zip = workspace["tmp"] / "rel-toml.zip"
+    with zipfile.ZipFile(rel_toml_zip, "w") as zf:
+        db_bytes = (workspace["state"] / "archive.sqlite3").read_bytes()
+        rel_toml = b'root = "relative/path"\n[subreddits]\n'
+        manifest = {
+            "created_at": "2026-12-25T00:00:00+00:00",
+            "files": {
+                "archive.sqlite3": hashlib.sha256(db_bytes).hexdigest(),
+                "organize.toml": hashlib.sha256(rel_toml).hexdigest(),
+            },
+        }
+        zf.writestr("archive.sqlite3", db_bytes)
+        zf.writestr("organize.toml", rel_toml)
+        zf.writestr(backup.MANIFEST, json.dumps(manifest))
+
+    res_rel_toml = subprocess.run(
+        [
+            RESTORE_SCRIPT, "backup", "--force", "--no-launchagent",
+            "--state", target_state, "--mapping", target_mapping, rel_toml_zip,
+        ],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_rel_toml.returncode == 1
+    assert "must be absolute" in res_rel_toml.stderr
+
+    # Duplicate destination paths (e.g. --mapping pointing to archive.sqlite3) are rejected upfront.
+    res_dup_dest = subprocess.run(
+        [
+            RESTORE_SCRIPT, "backup", "--force", "--no-launchagent",
+            "--state", target_state, "--inbox", workspace["inbox"],
+            "--mapping", target_state / "archive.sqlite3",
+        ],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_dup_dest.returncode == 1
+    assert "Duplicate restore destination" in res_dup_dest.stderr
 
 
 def test_restore_launchagent_lifecycle_locks_before_bootout_and_requires_plist(tmp_path, monkeypatch):
@@ -323,9 +362,23 @@ def test_restore_launchagent_lifecycle_locks_before_bootout_and_requires_plist(t
         restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
     assert [cmd[1] for cmd in calls] == ["print"]
 
-    # 3. With plist present, stops agent under locks, releases locks before bootstrap, and restarts even on error.
+    # 3. Loaded LaunchAgent managing a DIFFERENT --state is left untouched (no bootout/bootstrap).
     calls.clear()
-    plist.write_text("<plist/>", encoding="utf-8")
+    other_state = tmp_path / "other-state"
+    plist.write_bytes(plistlib.dumps({
+        "Label": restore_mod.LABEL,
+        "ProgramArguments": ["/bin/reddit-saved-schedule", "--state", str(other_state)],
+    }))
+    rc_other = restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
+    assert rc_other == 0
+    assert [cmd[1] for cmd in calls] == ["print"]
+
+    # 4. With plist matching state, stops agent under locks, releases locks before bootstrap, and restarts even on error.
+    calls.clear()
+    plist.write_bytes(plistlib.dumps({
+        "Label": restore_mod.LABEL,
+        "ProgramArguments": ["/bin/reddit-saved-schedule", "--state", str(state)],
+    }))
     lock_released_before_bootstrap = []
 
     def fake_run_check_lock(cmd, **kwargs):
@@ -341,6 +394,16 @@ def test_restore_launchagent_lifecycle_locks_before_bootout_and_requires_plist(t
     assert rc_err == 1
     assert [cmd[1] for cmd in calls] == ["print", "bootout", "bootstrap"]
     assert lock_released_before_bootstrap == [True]
+
+    # 5. If callback raises RollbackError, LaunchAgent is kept stopped (bootstrap is NOT called).
+    calls.clear()
+
+    def raise_rollback():
+        raise restore_mod.RollbackError("simulated rollback failure")
+
+    with pytest.raises(restore_mod.RollbackError, match="simulated rollback failure"):
+        restore_mod._run_under_locks_and_launchagent(state, launchagents, True, raise_rollback)
+    assert [cmd[1] for cmd in calls] == ["print", "bootout"]
 
 
 def test_restore_preflight_schema_index_overwrite_rollback_and_path_rebasing(workspace, python_env, monkeypatch):
@@ -455,6 +518,25 @@ def test_restore_preflight_schema_index_overwrite_rollback_and_path_rebasing(wor
     assert dst_journal.read_bytes() == b"old-journal"
     assert dst_b.read_bytes() == b"old-mapping"
 
+    # 6. Backup omitting picture-only-posts.txt prints a clear notice when a local copy exists.
+    no_pic_zip = workspace["tmp"] / "no-pic.zip"
+    with zipfile.ZipFile(no_pic_zip, "w") as zf:
+        db_bytes = (workspace["state"] / "archive.sqlite3").read_bytes()
+        zf.writestr("archive.sqlite3", db_bytes)
+        zf.writestr(backup.MANIFEST, json.dumps({
+            "created_at": "2026-12-25T00:00:00+00:00",
+            "files": {"archive.sqlite3": hashlib.sha256(db_bytes).hexdigest()},
+        }))
+    pic_state = workspace["tmp"] / "pic-notice-state"
+    pic_state.mkdir()
+    (pic_state / "picture-only-posts.txt").write_text("vid1\n", encoding="utf-8")
+    res_pic_note = subprocess.run(
+        [RESTORE_SCRIPT, "backup", "--dry-run", "--no-launchagent", "--state", pic_state, no_pic_zip],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_pic_note.returncode == 0, res_pic_note.stdout + res_pic_note.stderr
+    assert "local picture-only-posts.txt is not in this backup" in res_pic_note.stdout
+
 
 def test_rebuild_archive_from_filenames_and_captures_deduplicates_future_downloads(workspace, stub_tools):
     organized_root = workspace["tmp"] / "Media"
@@ -469,11 +551,14 @@ def test_rebuild_archive_from_filenames_and_captures_deduplicates_future_downloa
     f_gal2_name = "r_origami u_alice posted-2026-11-19 id-g1 item-02of02 downloaded-2026-12-24 image-100x100 Slide.png"
 
     # Put p1 in BOTH queue and organized folder (rebuild should prefer the organized copy and report 1 duplicate).
+    # Put g1 item 2 inside a hidden organized folder (.Private) to verify hidden directories are traversed.
+    hidden_dir = organized_root / ".Private"
+    hidden_dir.mkdir()
     (workspace["queue"] / f_img_name).write_bytes(PNG_1X1)
     (workspace["queue"] / f_vid_name).write_bytes(b"FAKE_MP4")
     (art_dir / f_img_name).write_bytes(PNG_1X1)
     (art_dir / f_gal1_name).write_bytes(PNG_1X1)
-    (art_dir / f_gal2_name).write_bytes(PNG_1X1)
+    (hidden_dir / f_gal2_name).write_bytes(PNG_1X1)
     (art_dir / "notes.txt").write_text("unrelated", encoding="utf-8")
     (art_dir / "link.png").symlink_to(art_dir / f_img_name)
 
@@ -532,9 +617,16 @@ def test_rebuild_archive_from_filenames_and_captures_deduplicates_future_downloa
         org_rows = db.execute("SELECT post_id, item, destination FROM organized_media ORDER BY post_id, item").fetchall()
         assert [(r[0], r[1]) for r in org_rows] == [("g1", 1), ("g1", 2), ("p1", 0)]
         assert str(art_dir / f_img_name) == org_rows[2][2]
-        # Exact posted_at and coverage_state were seeded from capture.
+        # Exact posted_at, captured_at, and coverage_state were seeded into post_metadata, media_metadata, and JSONL.
         assert db.execute("SELECT posted_at FROM post_metadata WHERE post_id = 'p1'").fetchone()[0] == "2026-11-17T08:45:12+00:00"
+        p1_meta = json.loads(db.execute("SELECT details FROM media_metadata WHERE post_id = 'p1' AND item = 0").fetchone()[0])
+        assert p1_meta["posted_at"] == "2026-11-17T08:45:12+00:00"
+        assert p1_meta["captured_at"] == "2026-12-24T12:00:00+00:00"
         assert db.execute("SELECT latest_top_post_id FROM coverage_state WHERE id = 1").fetchone()[0] == "p1"
+    exported_lines = [json.loads(line) for line in (workspace["state"] / "media-metadata.jsonl").read_text(encoding="utf-8").splitlines()]
+    p1_exported = next(row for row in exported_lines if row["post_id"] == "p1")
+    assert p1_exported["posted_at"] == "2026-11-17T08:45:12+00:00"
+    assert p1_exported["captured_at"] == "2026-12-24T12:00:00+00:00"
 
     # 3. Refuses overwrite without --force.
     res_again = subprocess.run(
@@ -574,6 +666,30 @@ def test_rebuild_archive_from_filenames_and_captures_deduplicates_future_downloa
     )
     assert res_unmounted.returncode == 1
     assert "Configured organized media root is unavailable" in res_unmounted.stderr
+
+    # Missing default organize.toml or relative root in organize.toml also aborts default rebuild.
+    res_missing_map = subprocess.run(
+        [
+            RESTORE_SCRIPT, "rebuild", "--dry-run", "--no-launchagent",
+            "--state", workspace["state"], "--queue", workspace["queue"],
+            "--mapping", workspace["tmp"] / "does-not-exist.toml",
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_missing_map.returncode == 1
+    assert "Configured organizer mapping is unavailable" in res_missing_map.stderr
+
+    rel_mapping = workspace["tmp"] / "rel-organize.toml"
+    rel_mapping.write_text('root = "relative/media"\n[subreddits]\n', encoding="utf-8")
+    res_rel_map = subprocess.run(
+        [
+            RESTORE_SCRIPT, "rebuild", "--dry-run", "--no-launchagent",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", rel_mapping,
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_rel_map.returncode == 1
+    assert "must be absolute" in res_rel_map.stderr
 
     unreadable_dir = art_dir / "locked-sub"
     unreadable_dir.mkdir()

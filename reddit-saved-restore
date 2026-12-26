@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import sqlite3
@@ -56,6 +57,10 @@ VIDEO_MEDIA_RE = re.compile(
     re.ASCII,
 )
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+
+
+class RollbackError(OSError):
+    """Raised when restoring original files fails after a mid-publish error."""
 
 
 def _path_exists_strict(path):
@@ -122,12 +127,22 @@ def _reserve_backup_slot(path):
         return Path(slot.name)
 
 
+def _check_unique_destinations(plan):
+    seen = {}
+    for label, _, dest, _ in plan:
+        key = dest.parent.resolve() / dest.name
+        if key in seen:
+            raise ValueError(f"Duplicate restore destination for {seen[key]} and {label}: {dest}")
+        seen[key] = label
+
+
 def _publish_staged_files(plan, force):
     """Recheck overwrites, stage all replacements beside targets, and publish with full rollback on error.
 
     Each plan entry is (label, source_path, destination_path, mode).
     Caller must hold schedule.lock and run.lock.
     """
+    _check_unique_destinations(plan)
     existing = [dest for _, _, dest, _ in plan if _path_exists_strict(dest)]
     if existing and not force:
         joined = ", ".join(str(p) for p in existing)
@@ -172,21 +187,27 @@ def _publish_staged_files(plan, force):
                         sidecar_backups.append((sidecar, sc_bak))
 
             staged_path.replace(dest)
-    except BaseException:
+    except BaseException as publish_error:
+        rollback_failures = []
         for dest, backup_path in reversed(swapped):
             try:
                 if backup_path is not None:
                     backup_path.replace(dest)
                 else:
                     dest.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as rb_err:
+                detail = f"{dest} (preserved backup: {backup_path}): {rb_err}" if backup_path else f"{dest}: {rb_err}"
+                rollback_failures.append(detail)
         for sidecar, sc_bak in reversed(sidecar_backups):
             try:
                 if _path_exists_strict(sc_bak):
                     sc_bak.replace(sidecar)
-            except OSError:
-                pass
+            except OSError as rb_err:
+                rollback_failures.append(f"{sidecar} (preserved backup: {sc_bak}): {rb_err}")
+        if rollback_failures:
+            raise RollbackError(
+                f"Publish failed ({publish_error}) and rollback failed for: " + "; ".join(rollback_failures)
+            ) from publish_error
         raise
     else:
         for _, backup_path in swapped:
@@ -253,12 +274,32 @@ def _acquire_exclusive_locks(state):
     return stack
 
 
-def _run_under_locks_and_launchagent(state, launchagents, manage_launchagent, callback):
-    """Acquire both locks first, stop LaunchAgent (if loaded and restartable), run callback, release locks, restart."""
+def _read_plist_paths(plist):
+    """Extract --state/--inbox/--queue/--mapping paths from LaunchAgent ProgramArguments."""
+    try:
+        with plist.open("rb") as f:
+            data = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+    prog_args = data.get("ProgramArguments")
+    if not isinstance(prog_args, list):
+        return {}
+    extracted = {}
+    flags = {"--state": "state", "--inbox": "inbox", "--queue": "queue", "--mapping": "mapping"}
+    for idx, token in enumerate(prog_args):
+        if token in flags and idx + 1 < len(prog_args) and isinstance(prog_args[idx + 1], str):
+            extracted[flags[token]] = Path(prog_args[idx + 1]).expanduser().absolute()
+    return extracted
+
+
+def _run_under_locks_and_launchagent(state, launchagents, manage_launchagent, callback, *, expected_paths=None):
+    """Acquire both locks first, stop LaunchAgent if it manages this state, run callback, release locks, restart."""
     domain = f"gui/{os.getuid()}"
     service = f"{domain}/{LABEL}"
     plist = launchagents / f"{LABEL}.plist"
     was_loaded = False
+    rollback_failed = False
+    plist_paths = {}
     callback_rc = 1
 
     locks = _acquire_exclusive_locks(state)
@@ -274,19 +315,50 @@ def _run_under_locks_and_launchagent(state, launchagents, manage_launchagent, ca
                             f"LaunchAgent {service} is loaded, but its plist is missing ({plist}); "
                             f"run ./install before restoring."
                         )
-                    subprocess.run([LAUNCHCTL, "bootout", service], check=True)
-                    was_loaded = True
-                    print(f"Stopped LaunchAgent: {service}")
-            callback_rc = callback()
+                    plist_paths = _read_plist_paths(plist)
+                    plist_state = plist_paths.get("state")
+                    if plist_state is not None and plist_state.resolve() != state.resolve():
+                        print(
+                            f"LaunchAgent {service} manages a different state directory ({plist_state}); "
+                            f"leaving it untouched."
+                        )
+                    else:
+                        subprocess.run([LAUNCHCTL, "bootout", service], check=True)
+                        was_loaded = True
+                        print(f"Stopped LaunchAgent: {service}")
+            try:
+                callback_rc = callback()
+            except RollbackError:
+                rollback_failed = True
+                raise
     finally:
         if was_loaded:
-            try:
-                _bootstrap_agent(domain, plist)
-                print(f"Restarted LaunchAgent: {service}")
-            except (OSError, subprocess.CalledProcessError) as error:
-                print(f"ERROR: Could not restart LaunchAgent {service}: {error}", file=sys.stderr)
-                if callback_rc == 0:
-                    callback_rc = 1
+            if rollback_failed:
+                print(
+                    f"ERROR: Keeping LaunchAgent {service} stopped because rollback failed; "
+                    f"recover preserved files before reloading.",
+                    file=sys.stderr,
+                )
+            else:
+                try:
+                    _bootstrap_agent(domain, plist)
+                    print(f"Restarted LaunchAgent: {service}")
+                except (OSError, subprocess.CalledProcessError) as error:
+                    print(f"ERROR: Could not restart LaunchAgent {service}: {error}", file=sys.stderr)
+                    if callback_rc == 0:
+                        callback_rc = 1
+                if expected_paths and plist_paths:
+                    mismatched = [
+                        key for key, target in expected_paths.items()
+                        if target is not None
+                        and key in plist_paths
+                        and plist_paths[key].resolve() != target.resolve()
+                    ]
+                    if mismatched:
+                        print(
+                            f"Note: LaunchAgent plist still references different {', '.join(mismatched)} path(s); "
+                            f"run ./install to update it."
+                        )
     return callback_rc
 
 
@@ -334,8 +406,31 @@ def _resolve_backup_targets(args, state):
     return zip_path, mapping, local_paths
 
 
-def _rebase_restored_paths_json(staged_paths_file, args, mapping, zip_path, local_paths):
-    """Keep restored paths.json consistent with explicitly selected target paths or --skip-mapping."""
+def _validate_mapping_structure(path):
+    """Validate organize.toml syntax and schema (root and subreddits types) without requiring disk paths to exist."""
+    try:
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Could not read organizer mapping ({path}): {error}") from error
+    root = parsed.get("root", "")
+    if not isinstance(root, str):
+        raise ValueError(f"Invalid 'root' value in organizer mapping ({path}): expected a string.")
+    if root.strip() and not Path(root).expanduser().is_absolute():
+        raise ValueError(f"Invalid 'root' path in organizer mapping ({path}): must be absolute or start with ~/")
+    subreddits = parsed.get("subreddits", {})
+    if not isinstance(subreddits, dict):
+        raise ValueError(f"Invalid [subreddits] table in organizer mapping ({path}).")
+    seen = set()
+    for name, value in subreddits.items():
+        key = name.casefold()
+        if not isinstance(value, str) or key in seen:
+            raise ValueError(f"Invalid or duplicate subreddit entry {name!r} in organizer mapping ({path}).")
+        seen.add(key)
+    return parsed
+
+
+def _rebase_restored_paths_json(staged_paths_file, args, mapping, local_paths):
+    """Keep restored paths.json consistent with the resolved mapping destination and explicit path flags."""
     raw = json.loads(staged_paths_file.read_text(encoding="utf-8"))
     updated = dict(raw)
     if args.inbox is not None:
@@ -343,24 +438,18 @@ def _rebase_restored_paths_json(staged_paths_file, args, mapping, zip_path, loca
     if args.queue is not None:
         updated["queue"] = str(args.queue.expanduser().absolute())
     if args.skip_mapping:
-        if args.mapping is not None:
+        if args.mapping is not None or args.inbox is not None:
             updated["mapping"] = str(mapping)
         elif local_paths is not None:
             updated["mapping"] = str(local_paths["mapping"].expanduser().absolute())
     else:
-        used_custom_mapping = (
-            args.mapping is not None
-            or args.inbox is not None
-            or (args.backup_zip is not None and local_paths is None and zip_path.parent.name == "Backup")
-        )
-        if used_custom_mapping:
-            updated["mapping"] = str(mapping)
+        updated["mapping"] = str(mapping)
     if updated != raw:
         staged_paths_file.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
 
 
 def _extract_and_verify_backup(zip_path, staging_dir):
-    """Verify backup manifest, member names, SHA-256 digests, config syntax, and SQLite + index export."""
+    """Verify backup manifest, member names, SHA-256 digests, config structure, and SQLite + index export."""
     manifest = backup.read_manifest(zip_path)
     if manifest is None:
         raise ValueError(f"Backup ZIP is missing, unreadable, or failed SHA-256 manifest verification: {zip_path}")
@@ -384,9 +473,9 @@ def _extract_and_verify_backup(zip_path, staging_dir):
 
     if "organize.toml" in files:
         try:
-            tomllib.loads((staging_dir / "organize.toml").read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            raise ValueError(f"Backup organize.toml is invalid TOML: {error}") from error
+            _validate_mapping_structure(staging_dir / "organize.toml")
+        except ValueError as error:
+            raise ValueError(f"Backup organize.toml is invalid: {error}") from error
     if "paths.json" in files:
         try:
             raw_paths = json.loads((staging_dir / "paths.json").read_text(encoding="utf-8"))
@@ -413,7 +502,7 @@ def _cmd_restore_backup(args):
         manifest, summary = _extract_and_verify_backup(zip_path, staging)
 
         if "paths.json" in manifest["files"]:
-            _rebase_restored_paths_json(staging / "paths.json", args, mapping, zip_path, local_paths)
+            _rebase_restored_paths_json(staging / "paths.json", args, mapping, local_paths)
 
         plan = []
         for name in sorted(manifest["files"]):
@@ -424,6 +513,7 @@ def _cmd_restore_backup(args):
             else:
                 plan.append((name, staging / name, state / name, 0o600))
         plan.append(("media-metadata.jsonl", staging / "media-metadata.jsonl", state / "media-metadata.jsonl", 0o600))
+        _check_unique_destinations(plan)
 
         existing = [dest for _, _, dest, _ in plan if _path_exists_strict(dest)]
         print(f"Verified backup: {zip_path}")
@@ -437,6 +527,9 @@ def _cmd_restore_backup(args):
         for name, _, dest, _ in plan:
             note = " [overwrite]" if _path_exists_strict(dest) else " [new]"
             print(f"    - {name} -> {dest}{note}")
+
+        if "picture-only-posts.txt" not in manifest["files"] and _path_exists_strict(state / "picture-only-posts.txt"):
+            print("Note: local picture-only-posts.txt is not in this backup and will be left untouched.")
 
         if args.dry_run:
             if existing and not args.force:
@@ -457,12 +550,20 @@ def _cmd_restore_backup(args):
                 print(f"Destination path is a directory, not a file: {dest}", file=sys.stderr)
                 return 1
 
+        expected_paths = {
+            "inbox": args.inbox.expanduser().absolute() if args.inbox is not None else None,
+            "queue": args.queue.expanduser().absolute() if args.queue is not None else None,
+            "mapping": None if args.skip_mapping else mapping,
+        }
+
         def _apply_restore():
             _publish_staged_files(plan, force=args.force)
             print(f"Restored {len(plan)} file(s) from {zip_path.name} (including media-metadata.jsonl).")
             return 0
 
-        return _run_under_locks_and_launchagent(state, launchagents, not args.no_launchagent, _apply_restore)
+        return _run_under_locks_and_launchagent(
+            state, launchagents, not args.no_launchagent, _apply_restore, expected_paths=expected_paths
+        )
 
 
 def _parse_iso_date(text):
@@ -601,23 +702,22 @@ def _collect_rebuild_scan_dirs(args, state):
                 f"Configured media queue is unavailable: {queue} "
                 f"(mount it or pass explicit scan directories)."
             )
+        if not _path_exists_strict(mapping):
+            raise OSError(
+                f"Configured organizer mapping is unavailable: {mapping} "
+                f"(restore it or pass explicit scan directories)."
+            )
+        parsed = _validate_mapping_structure(mapping)
         scan_dirs = [queue]
-        if _path_exists_strict(mapping):
-            try:
-                parsed = tomllib.loads(mapping.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as error:
-                raise ValueError(f"Could not read organizer mapping ({mapping}): {error}") from error
-            root_raw = parsed.get("root", "")
-            if not isinstance(root_raw, str):
-                raise ValueError(f"Invalid 'root' value in organizer mapping ({mapping}).")
-            if root_raw.strip():
-                root_dir = Path(root_raw).expanduser().absolute()
-                if not root_dir.is_dir():
-                    raise OSError(
-                        f"Configured organized media root is unavailable: {root_dir} "
-                        f"(mount it or pass explicit scan directories)."
-                    )
-                scan_dirs.append(root_dir)
+        root_raw = parsed.get("root", "")
+        if root_raw.strip():
+            root_dir = Path(root_raw).expanduser().absolute()
+            if not root_dir.is_dir():
+                raise OSError(
+                    f"Configured organized media root is unavailable: {root_dir} "
+                    f"(mount it or pass explicit scan directories)."
+                )
+            scan_dirs.append(root_dir)
 
     deduped = []
     seen = set()
@@ -673,7 +773,7 @@ def _scan_media_files(scan_dirs, queue):
 
     for root_dir in scan_dirs:
         for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False, onerror=_raise_walk_error):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames.sort()
             current_path = Path(current_root)
             for filename in sorted(filenames):
                 if filename.startswith("."):
@@ -728,9 +828,33 @@ def _build_rebuilt_archive(staging_dir, records, loaded_captures):
         create_coverage_tables(db)
         metadata.create_tables(db)
 
+        capture_posts = {}
+        for capture in loaded_captures:
+            for post in capture.posts:
+                pid = post["post_id"]
+                existing_post = capture_posts.get(pid)
+                if existing_post is None:
+                    capture_posts[pid] = dict(post)
+                else:
+                    merged = dict(existing_post)
+                    for field in ("author", "posted_at", "captured_at", "title", "permalink", "subreddit"):
+                        if post.get(field):
+                            merged[field] = post[field]
+                    capture_posts[pid] = merged
+
         with db:
             for (post_id, item), entry in sorted(records.items()):
-                details = entry["details"]
+                details = dict(entry["details"])
+                cap_post = capture_posts.get(post_id)
+                if cap_post:
+                    if cap_post.get("posted_at"):
+                        details["posted_at"] = cap_post["posted_at"]
+                    if cap_post.get("captured_at"):
+                        details["captured_at"] = cap_post["captured_at"]
+                    if cap_post.get("author"):
+                        details["author"] = cap_post["author"]
+                    if cap_post.get("title"):
+                        details["title"] = cap_post["title"]
                 db.execute("INSERT INTO media VALUES (?, ?, ?, 0)", (post_id, item, entry["filename"]))
                 metadata.write_metadata(db, details)
                 if details["author"] or details["posted_at"]:
