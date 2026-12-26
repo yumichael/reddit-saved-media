@@ -79,7 +79,7 @@ flowchart TD
 | `backoff-until` | `state/` | Persistent download cooldown timestamp shared across invocations after rate limiting. |
 | `picture-only-posts.txt` | `state/` | User-owned per-post list forcing video-only downloads even when audio exists. |
 | `media-metadata.jsonl` | `state/` | Regenerable JSONL export derived from `archive.sqlite3`. |
-| Backup ZIPs | `Backup/` | SHA-256-verified snapshots (`latest` and validated `previous`) of restorable local state plus `organize.toml`. |
+| Backup ZIPs | `Backup/` | ZIP- and SHA-256-verified snapshots (`latest` and previous copy) of local state plus `organize.toml`; restore performs additional config-syntax and export validation before applying. |
 
 These ownership boundaries explain several key behaviors directly:
 
@@ -112,7 +112,11 @@ Transient download errors retry up to 3 attempts (`attempts < 3`) before becomin
 
 Both `reddit_saved_capture.py` and `reddit-saved-capture.js` retain a 10-post anchor window and require at least two remembered anchors in recorded order to confirm overlap for multi-post baselines, preventing a single unsaved-and-re-saved post near the top from falsely confirming overlap. Captures that do not cover the top of Saved (slot `0`, whether a post or a confirmed non-post in `skipped_indices`), skip unaccounted slots, encounter unidentified cards, or have not confirmed overlap with the remembered target show prominent HUD warnings and require explicit confirmation before saving.
 
-However, the browser `localStorage` target is strictly an advisory scroll aid, while `archive.sqlite3` is the sole authoritative ledger. Browser storage cannot observe discarded capture files, `dismiss-gap` commands, restores, or captures processed on another machine, so mirroring `coverage_gaps` in `localStorage` would inevitably drift. The two sides also intentionally differ on edge cases: the browser HUD treats a 1-post singleton target as reached whenever that post appears (still raising red coverage warnings if slot `0` or continuity is missing), whereas the SQLite ledger enforces stricter baseline advancement rules—never advancing `coverage_state` or closing gaps when `unidentified_count > 0`, and never overwriting `latest_top_post_id` or opening gaps for historical captures (`captured_at < previous_captured_at`). When a singleton baseline is present in a subsequent qualifying capture, the ledger upgrades it only if the capture contains multiple posts and ends at that anchor; when the anchor is absent, the ledger advances while recording a gap back to it.
+However, the browser `localStorage` target is strictly an advisory scroll aid, while `archive.sqlite3` is the sole authoritative ledger. Browser storage cannot observe discarded capture files, `dismiss-gap` commands, restores, or captures processed on another machine, so mirroring `coverage_gaps` in `localStorage` would inevitably drift.
+
+The SQLite ledger also enforces stricter baseline advancement rules than the HUD: captures with `unidentified_count > 0` never advance `coverage_state` or close existing gaps, and historical captures (`captured_at < previous_captured_at`) never overwrite `latest_top_post_id` or open new gaps.
+
+Singleton baselines highlight this distinction directly. The browser HUD treats a 1-post singleton target as reached whenever that post appears (still raising red coverage warnings if slot `0` or continuity is missing). In the SQLite ledger, when a singleton baseline is present in a subsequent qualifying capture, the ledger upgrades it only if the capture contains multiple posts and ends at that anchor; when the anchor is absent, the ledger advances while recording a gap back to it.
 
 ### SQLite `DELETE` Journal Mode for Read-Only Readers
 
@@ -122,13 +126,13 @@ Under SQLite WAL mode, opening a database with `?mode=ro` can create `-wal`/`-sh
 
 ### Non-Blocking Lock Hierarchy and Lock-Free Inspection
 
-Two `fcntl.flock(..., LOCK_EX | LOCK_NB)` locks in `state/` coordinate concurrency: `schedule.lock` serializes scheduled runs (contention exits `0` silently so overlapping `launchd` triggers are no-ops), and `run.lock` serializes all archive, queue, config, and backup mutations (contention exits `75` / `PENDING` or defers in runtime and restore commands, whereas `./install` exits `1` after creating missing directories and any blank initial mapping). Any command acquiring both locks (`install`, `reddit-saved-restore`, `reddit-saved-schedule`) must acquire `schedule.lock` before `run.lock` to prevent deadlocks, and `install` and `reddit-saved-restore` must hold both locks before calling `launchctl bootout`.
+Two `fcntl.flock(..., LOCK_EX | LOCK_NB)` locks in `state/` coordinate concurrency: `schedule.lock` serializes scheduled runs (contention exits `0` silently so overlapping `launchd` triggers are no-ops), and `run.lock` serializes archive, queue, config, and backup mutations during normal operations (contention exits `75` / `PENDING` or defers in runtime and restore commands, whereas `./install` exits `1` after creating missing directories and any absent initial mapping before acquiring either lock). Any command acquiring both locks (`install`, `reddit-saved-restore`, `reddit-saved-schedule`) must acquire `schedule.lock` before `run.lock` to prevent deadlocks, and `install` and `reddit-saved-restore` must hold both locks before calling `launchctl bootout`.
 
 Lock-free read-only readers (`reddit-saved-status`, `--dry-run`) never take `run.lock` so inspection stays responsive during long downloads; multi-table readers wrap `?mode=ro` queries in a single read transaction for cross-table consistency.
 
 ### Durable Staging, Exclusive Publication, and Reconcile-on-Retry
 
-Persistent state files are updated via atomic sibling-temp replacement (with `fsync` for core state and backup files; `media-metadata.jsonl` uses flush-and-replace and `organize.toml` uses temp-file replacement). Media files download into `state/staging/`, record `(post_id, item, filename, pending = 1)` in SQLite, and move into `Media Queue` via non-overwriting atomic moves (with cross-volume copy and macOS creation-time preservation). Queue publish failures abort the download batch immediately without incrementing `failures`, preventing a disconnected cloud drive from burning retry attempts.
+Persistent state files are updated via atomic sibling-temp replacement (with `fsync` for core state and backup files; `media-metadata.jsonl` uses flush-and-replace and `organize.toml` uses temp-file replacement). Media files download into `state/staging/`, record `(post_id, item, filename, pending = 1)` in SQLite, and move into `Media Queue` via non-overwriting exclusive rename on the same volume, or a cross-volume copy with macOS creation-time preservation and atomic destination publication followed by source deletion. Queue publish failures abort the download batch immediately without incrementing `failures`, preventing a disconnected cloud drive from burning retry attempts.
 
 On retry, interrupted `pending = 1` rows reconcile byte-identical files already present in `Media Queue` and mark `pending = 0`. If the staging file is already gone for a `pending = 1` row, publication assumes the move already succeeded—because Finder may have moved the published file out of `Media Queue` before SQLite committed. Similarly, `reddit-saved-organize` verifies `root` upfront and records pending moves in `organized_media` before moving so interrupted moves reconcile cleanly on the next run.
 
@@ -158,9 +162,9 @@ Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes 
 
 ### Validated Backups and Rollback-Safe Restore
 
-Backups defer while any `media.pending != 0` row exists, refuse to drop an unavailable `organize.toml` if the previous backup included it, snapshot SQLite online into a verified `DELETE`-mode copy, and stage and validate `latest` locally before rotating it to `previous`.
+Backups defer while any `media.pending != 0` row exists, refuse to drop an unavailable `organize.toml` if the previous backup included it, snapshot SQLite online into a `DELETE`-mode copy checked with `PRAGMA quick_check`, verify ZIP readability and SHA-256 manifest digests, and stage and integrity-check `latest` locally before rotating it to `previous`.
 
-`reddit-saved-restore` verifies SHA-256 digests, config syntax, SQLite `quick_check`, and staged `media-metadata.jsonl` generation before touching live files, refuses to overwrite existing targets without `--force`, stops and restarts the LaunchAgent only when its plist targets the restored `--state` (leaving an agent targeting a different state directory untouched while proceeding with the restore), stages all replacements beside their destinations with rollback on mid-publish failure, and intentionally leaves the LaunchAgent stopped if rollback fails so scheduled runs cannot touch half-restored state.
+Backup integrity verification does not validate configuration file syntax; `reddit-saved-restore` performs full restorability validation before touching live files—checking member allowlists, SHA-256 digests, `organize.toml` and `paths.json` syntax, SQLite `quick_check`, and staged `media-metadata.jsonl` generation. Restore refuses to overwrite existing targets without `--force`, stops and restarts the LaunchAgent only when its plist targets the restored `--state` (leaving an agent targeting a different state directory untouched while proceeding with the restore), stages all replacements beside their destinations with rollback on mid-publish failure, and intentionally leaves the LaunchAgent stopped if rollback fails so scheduled runs cannot touch half-restored state.
 
 ### Safe, Consolidated macOS Notifications
 
@@ -170,7 +174,7 @@ Backups defer while any `media.pending != 0` row exists, refuse to drop an unava
 
 | Code | Constant | Semantics |
 | --- | --- | --- |
-| `0` | — | Completed cleanly. When a capture's downloader returns `NEEDS_REVIEW` (`3`), `reddit-saved-schedule` still moves the capture to `Processed/` and keeps exit status `0` so `launchd` does not treat completed captures with exhausted or unresolved items as a job failure (while still emitting a `"Needs review"` notification). |
+| `0` | — | Completed cleanly. When a capture's downloader returns `NEEDS_REVIEW` (`3`), `reddit-saved-schedule` still moves the capture to `Processed/` and keeps exit status `0` so `launchd` does not treat completed captures with exhausted or unresolved items as a job failure (while still surfacing the review status in the consolidated notification). |
 | `3` | `NEEDS_REVIEW` | Retryable work finished, but unresolved posts, exhausted failures (`attempts >= 3`), invalid `organize.toml`, or invalid/duplicate captures need attention. Propagated by `reddit-saved-download`, skipped invalid/duplicate captures in `reddit-saved-schedule`, and `--retry-failures` runs. |
 | `75` | `PENDING` | Retryable deferral (`run.lock` busy, active `backoff-until`, `--batch-size` reached, newly triggered 429, or retryable failure) leaving captures in `Captures/` while still allowing post-run publishing and backup. |
 | `1` | — | Fatal operational error (invalid capture in standalone `reddit-saved-download`, invalid `paths.json`, unmounted `queue.parent`, queue publish failure, coverage/rename failure, unexpected `OSError`, or a backup failure when no nonzero status was already set). |
