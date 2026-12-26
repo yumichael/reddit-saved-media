@@ -4,7 +4,7 @@ This document explains what Reddit Saved Media must accomplish, how its componen
 
 **Maintenance scope rule:** Record decisions whose rationale, constraints, or consequences a developer needs to understand before changing the system—cross-component contracts, persistent-state semantics, externally imposed constraints, and deliberate tradeoffs. Leave locally self-explanatory implementation details to code comments, tests, and `README.md`; as a rule of thumb, if a point cannot be described without naming a specific internal function from this repository, it does not belong here.
 
-## 1. Purpose & Desired Outcome
+## 1. Purpose, Desired Outcome, & Project Constraints
 
 ### The Problem
 
@@ -26,23 +26,13 @@ The user saves Reddit posts containing images, GIFs, multi-item galleries, video
 - **Quiet, inspectable operation:** Background work stays unobtrusive when idle or waiting, alerts the user concisely when work finishes or needs attention, and allows inspecting health or retrying failures at any time.
 - **Recoverable, private, and single-user simple:** Both the media collection and its tracking history remain recoverable across interruptions and machine migrations, account credentials and personal data stay private, and the tool remains simple and focused on one user.
 
-## 2. Behavioral Requirements & Project Constraints
-
 ### Project Constraints
 
 - **Single-user, no-legacy-compatibility policy:** This is a personal macOS tool for one user. Format or config transitions use one-time local migrations rather than carrying backward-compatibility shims for obsolete inputs; obsolete files warn or fail cleanly instead of triggering hidden fallback behavior.
-- **Always safe to publish:** The repository may be switched between public and private on GitHub at any time. Never commit personal captures (`reddit-saved-*.json`/`.html`), `organize.toml`, `archive.sqlite3`, `paths.json`, `media-metadata.jsonl`, `picture-only-posts.txt`, logs, state backups, personal macOS paths or emails, or real Reddit usernames, post IDs, or titles.
-- **Zero third-party runtime dependencies:** Runtime scripts use only Python 3.11+ standard library modules plus external CLIs (`gallery-dl`, `yt-dlp`, `ffmpeg`/`ffprobe`, and built-in macOS tools). `reddit-saved-capture.js` is self-contained with no build step so it runs directly in Tampermonkey/Userscripts or Chrome DevTools Snippets.
+- **Always safe to publish:** The repository may be switched between public and private on GitHub at any time. Personal captures, configs, archives, metadata exports, logs, state backups, personal macOS paths or emails, and real Reddit usernames, post IDs, or titles must never be committed.
+- **Zero third-party package dependencies:** Runtime scripts rely only on Python 3.11+ standard library modules, standard external media CLIs (`gallery-dl`, `yt-dlp`, `ffmpeg`/`ffprobe`), and built-in macOS tools, with no third-party Python or JavaScript package dependencies or build step.
 
-### Behavioral Requirements
-
-- **Gap-aware browser capture & interruptible recovery:** While scrolling Reddit's Saved page from the top, the floating HUD displays live captured and incomplete recoverable post counts plus an advisory target from the last clean capture. Captures that do not start at the top, skip unaccounted slots, encounter unidentified cards, or have not confirmed overlap with the remembered target show prominent warnings and require explicit confirmation before saving. During per-post source lookups, the user can click **Save now** (stop remaining lookups and export immediately with partial recoveries) or **Cancel** (stop without exporting while keeping already-fetched links in tab memory for a later Save click).
-- **Faithful, idempotent background archiving:** Dropping `reddit-saved-*.json` captures into `Captures` processes captures oldest-first and downloads posts oldest-saved to newest-saved so Finder creation dates reflect save order for normal captures (later retries and historical backfills reflect their actual download time), while gallery and mixed-media items preserve `1..N` order. Videos preserve audio whenever available (falling back to video-only when no audio track exists, keeping Reddit GIFs video-only, and forcing video-only for posts listed in `picture-only-posts.txt`), and Imgur `removed.png` placeholders are rejected. Transient download errors retry up to 3 attempts so one broken item never blocks newer captures, exhausted items can be re-queued via `reddit-saved-status retry-failures` without re-processing archived captures, and Reddit throttling triggers a 2-hour cooldown.
-- **Freedom to organize & non-destructive personal configs:** Moving, renaming, or deleting files in `Media Queue` never causes re-downloads. `organize.toml` stays sorted case-insensitively alphabetically and appends newly downloaded subreddits without deleting existing assignments, comments, or formatting; `picture-only-posts.txt` preserves comments verbatim and refuses edits when unrecognized tokens exist. `reddit-saved-organize` moves only tracked files into existing subfolders under `root`, preserves Finder creation dates across volumes, never overwrites existing files, and re-organizes previously organized files moved back into `Media Queue`.
-- **Lock-free visibility & low-noise alerts:** `reddit-saved-status`, `reddit-saved-download --dry-run`, and `reddit-saved-organize --dry-run` run at any time—including during active downloads—without blocking on `run.lock` or modifying state. Notable scheduled runs send one consolidated macOS Notification Center alert (opt-out via `--no-notify` in `reddit-saved-schedule` and `./install`), while idle runs, no-progress lock deferrals, and repeated cooldown ticks stay silent.
-- **Verified backups & safe disaster recovery:** Completed state backs up automatically with SHA-256 verification and a validated previous snapshot. `reddit-saved-restore` verifies everything before modifying live files, refuses to overwrite existing files without `--force`, rolls back on mid-restore failure, and provides filename-based archive reconstruction if all backups are lost.
-
-## 3. System Architecture & State Ownership
+## 2. System Architecture & State Ownership
 
 ```mermaid
 flowchart TD
@@ -67,7 +57,7 @@ flowchart TD
 
 ### Execution Boundaries
 
-- **Signed-in browser tab:** `reddit-saved-capture.js` runs in Chrome on Reddit's Saved page, captures virtualized cards, performs paced `/comments/<id>/` lookups for incomplete recoverable cards (`crosspost`, `multi_media`, `gallery`, `video`, `gif`), and exports Capture Contract v1 JSON.
+- **Signed-in browser tab:** `reddit-saved-capture.js` runs directly in Tampermonkey/Userscripts or Chrome DevTools Snippets on Reddit's Saved page, captures virtualized cards, performs paced `/comments/<id>/` lookups for incomplete recoverable cards (`crosspost`, `multi_media`, `gallery`, `video`, `gif`), and exports Capture Contract v1 JSON.
 - **Installed LaunchAgent runtime (`state/bin/`):** `./install` copies the scheduled runtime bundle (`SCRIPTS` in [install](install)) into `~/Library/Application Support/Reddit Saved Media/bin`, persists `state/paths.json`, and loads `local.reddit-saved-media`. The LaunchAgent runs `reddit-saved-schedule` hourly and on load, which drives `reddit-saved-download`, updates coverage, exports metadata, syncs `organize.toml`, updates backups, and sends macOS notifications.
 - **Checkout-run manual CLIs:** `reddit-saved-organize`, `reddit-saved-status`, and `reddit-saved-restore` run directly from the repository checkout against the same `state/` directory and `paths.json`.
 
@@ -92,13 +82,13 @@ These ownership boundaries explain several key behaviors directly:
 - Processing a capture cleanly does not by itself prove complete history; gaps remain tracked in `coverage_gaps` until contiguous evidence bridges them or the user dismisses them.
 - Rebuilding `archive.sqlite3` from media filenames recovers identities for surviving files, but cannot reconstruct download history for files that were already deleted.
 
-## 4. Design Decisions & Rationale
+## 3. Design Decisions & Rationale
 
-### Browser-Only Authentication
+### Browser-Only Authentication and Interruptible Recovery
 
-Only `reddit-saved-capture.js` runs in the signed-in browser tab and uses `credentials: "same-origin"` when fetching `/comments/<id>/` to recover missing metadata, pacing lookups with a 3–6 second randomized pause and stopping on HTTP `403`/`429` or network-security blocks. The Python downloader never reads or transmits Reddit cookies or OAuth tokens and fetches only direct CDN URLs (`i.redd.it`, `i.imgur.com`, `v.redd.it`).
+Only `reddit-saved-capture.js` runs in the signed-in browser tab and uses `credentials: "same-origin"` when fetching `/comments/<id>/` to recover missing metadata, pacing lookups with a 3–6 second randomized pause and stopping on HTTP `403`/`429` or network-security blocks. The Python downloader never reads or transmits Reddit cookies or OAuth tokens and fetches only direct CDN URLs (`i.redd.it`, `i.imgur.com`, `v.redd.it`). Keeping authentication strictly in the browser avoids storing long-lived Reddit credentials on disk and isolates login-gated lookups to explicit user-initiated captures.
 
-Keeping Reddit authentication strictly inside the browser avoids storing long-lived session secrets on disk, keeps background automation simpler and safer, and isolates login-gated lookups to explicit user-initiated captures.
+Because paced per-post recovery can take a minute or more on large captures with many crossposts or lazy-loaded galleries, the HUD shows live captured and incomplete recoverable counts plus **Save now** (abort remaining lookups and export immediately with partial recoveries) and **Cancel** (abort without exporting or updating `localStorage`). Both controls abort in-flight fetches and pauses immediately while retaining already-recovered links in tab memory so a subsequent Save click skips completed lookups.
 
 ### Download Identity Survives Filesystem Changes
 
@@ -106,11 +96,17 @@ Downloaded media is keyed by `(post_id, item)` in `archive.sqlite3`, independent
 
 Users routinely rename, sort, and delete files after downloading them; treating queue or library presence as download history would undo those decisions on later captures. Consequently, normal deduplication relies on keeping `archive.sqlite3` (and its automated backups) intact, while `reddit-saved-restore rebuild` serves as a fallback for surviving files.
 
+### Download Ordering, Retries, and Rate-Limit Cooldown
+
+`reddit-saved-schedule` processes pending `reddit-saved-*.json` captures oldest-first, and `reddit-saved-download` downloads posts within each capture oldest-saved to newest-saved while preserving `1..N` order for gallery and mixed-media items. Processing oldest-first makes Finder creation dates reflect save order for normal captures (later retries and historical backfills reflect their actual download time).
+
+Transient download errors retry up to 3 attempts (`attempts < 3`) before becoming exhausted so a single broken host URL never blocks newer captures from advancing to `Processed/`. Exhausted items remain visible in `reddit-saved-status` and can be re-queued via `reddit-saved-status retry-failures`, which `reddit-saved-schedule` executes via `reddit-saved-download --retry-failures` using cached `resolved_sources` without re-processing archived captures or altering `coverage_state`. A Reddit `429` or network-security response atomically writes a 2-hour `state/backoff-until` cooldown rather than hammering Reddit.
+
 ### Separate Browser Scroll Aid and Authoritative Coverage Ledger
 
-Both `reddit_saved_capture.py` and `reddit-saved-capture.js` retain a 10-post anchor window and require at least two remembered anchors in recorded order to confirm overlap for multi-post baselines, preventing a single unsaved-and-re-saved post near the top from falsely confirming overlap. However, the browser `localStorage` target is strictly an advisory scroll aid, while `archive.sqlite3` is the sole authoritative ledger.
+Both `reddit_saved_capture.py` and `reddit-saved-capture.js` retain a 10-post anchor window and require at least two remembered anchors in recorded order to confirm overlap for multi-post baselines, preventing a single unsaved-and-re-saved post near the top from falsely confirming overlap. Captures that do not start at slot `0`, skip unaccounted slots, encounter unidentified cards, or have not confirmed overlap with the remembered target show prominent HUD warnings and require explicit confirmation before saving.
 
-Browser storage cannot observe discarded capture files, `dismiss-gap` commands, restores, or captures processed on another machine, so mirroring `coverage_gaps` in `localStorage` would inevitably drift. The two sides also intentionally differ on edge cases: the browser HUD treats a 1-post singleton target as reached whenever that post appears (still raising red coverage warnings if slot `0` or continuity is missing), whereas the SQLite ledger enforces stricter baseline advancement rules—never advancing `coverage_state` or closing gaps when `unidentified_count > 0`, and never overwriting `latest_top_post_id` or opening gaps for historical captures (`captured_at < previous_captured_at`).
+However, the browser `localStorage` target is strictly an advisory scroll aid, while `archive.sqlite3` is the sole authoritative ledger. Browser storage cannot observe discarded capture files, `dismiss-gap` commands, restores, or captures processed on another machine, so mirroring `coverage_gaps` in `localStorage` would inevitably drift. The two sides also intentionally differ on edge cases: the browser HUD treats a 1-post singleton target as reached whenever that post appears (still raising red coverage warnings if slot `0` or continuity is missing), whereas the SQLite ledger enforces stricter baseline advancement rules—never advancing `coverage_state` or closing gaps when `unidentified_count > 0`, and never overwriting `latest_top_post_id` or opening gaps for historical captures (`captured_at < previous_captured_at`).
 
 ### SQLite `DELETE` Journal Mode for Read-Only Readers
 
@@ -130,6 +126,12 @@ State files are updated via sibling temp file, `fsync`, and atomic replace. Medi
 
 On retry, interrupted `pending = 1` rows reconcile byte-identical files already present in `Media Queue` and mark `pending = 0`. If the staging file is already gone for a `pending = 1` row, publication assumes the move already succeeded—because Finder may have moved the published file out of `Media Queue` before SQLite committed. Similarly, `reddit-saved-organize` verifies `root` upfront and records pending moves in `organized_media` before moving so interrupted moves reconcile cleanly on the next run.
 
+### Non-Destructive User Configs and Re-Organizable Queue
+
+`organize.toml` and `picture-only-posts.txt` are hand-edited user files that are also updated by CLI tools. Keeping `[subreddits]` in `organize.toml` sorted case-insensitively alphabetically while preserving existing assignments, user comments, and formatting—and surfacing unsupported TOML syntax or concurrent edits as `NEEDS_REVIEW` rather than clobbering the file or aborting backups—keeps automation helpful without risking personal annotations. Likewise, `picture-only-posts.txt` updates preserve comments verbatim and refuse to modify files containing unrecognized tokens.
+
+`reddit-saved-organize` moves only tracked files into existing subfolders under `root`, preserves Finder creation dates across volumes, never overwrites existing files, and allows previously organized files moved back into `Media Queue` to be re-organized under updated mappings.
+
 ### Recoverable Queue Filenames Within APFS Limits
 
 Queue filenames pack seven space-free metadata fields (subreddit, author, post date, post ID, item index, download date, and media technical summary) before the title and lowercase extension, NFC-normalized and capped at 210 UTF-8 bytes on grapheme-cluster boundaries.
@@ -140,15 +142,15 @@ Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes 
 
 - **Collision-free `u_` profile subreddits:** Reddit internally represents every user profile as a subreddit named `u_<username>` and reserves the `u_` prefix so regular subreddits cannot start with `u_`. Normalizing `u/` and `user/` to `u_` unifies Reddit's inconsistent HTML (`r/u_<username>` vs. `u/<username>`) without collision risk.
 - **Zero-indexed feed & DOM virtualization:** Reddit assigns `feedindex="0"` to the newest Saved post and dehydrates scrolled-off cards into empty skeletons. `reddit-saved-capture.js` tracks slot `0` as the top of Saved, records confirmed ads/promoted posts/saved comments in `skipped_indices`, never overwrites captured metadata with empty strings, and never reverts enriched `content-href` values back to stale DOM attributes.
-- **DASH vs. HLS video streams & audio preservation:** Recovered HLS manifests can advertise SD-only streams, so `yt-dlp` prefers DASH (`.mpd`) while still probing HLS when DASH lacks audio (unless picture-only or a Reddit GIF). Effective post kind checks `resolved_kind` before `kind` so crossposted videos preserve audio, while `resolved_sources` cache entries take precedence over incomplete capture cards for crosspost resolution.
+- **DASH vs. HLS video streams & audio preservation:** Recovered HLS manifests can advertise SD-only streams, so `yt-dlp` prefers DASH (`.mpd`) while still probing HLS when DASH lacks audio (unless picture-only or a Reddit GIF). Default video selection preserves audio whenever available and falls back to video-only when no audio track exists; effective post kind checks `resolved_kind` before `kind` so crossposted videos preserve audio, Reddit GIFs stay video-only, `picture-only-posts.txt` overrides force video-only, and complete `resolved_sources` cache entries take precedence over incomplete capture cards for crosspost resolution.
 - **Imgur tombstones & media inspection fallbacks:** Deleted Imgur images return a 503-byte `removed.png` placeholder rejected by filename or exact SHA-256 digest before archiving. Video inspection prefers `ffprobe` JSON (accounting for rotation matrices and ignoring `attached_pic` streams) with `ffmpeg` fallback; image inspection prefers `/usr/bin/sips` with `ffprobe` fallback.
 
 ### macOS LaunchAgent Lifecycle, Backups, & Consolidated Notifications
 
 - **Isolated installed runtime:** `launchd` starts agents with a minimal `PATH`, so `./install` copies `SCRIPTS` to `state/bin/`, snapshots the shell `PATH` order (preferring a stable `python3` directory outside virtualenvs and appending `/usr/bin:/bin:/usr/sbin:/sbin` for `osascript` and `sips`), and sets `umask 0o077` (plist `Umask` `63`). `launchctl bootstrap` retries with backoff after `bootout` to handle macOS teardown races.
 - **In-place log rotation:** Because `launchd` keeps `StandardOutPath`/`StandardErrorPath` open, `run.log` rotates to `run.log.1` above 5 MB by copying and truncating in place (`os.truncate`) rather than unlinking or renaming.
-- **Validated backups & rollback-safe restore:** Backups defer while any `media.pending != 0` row exists, refuse to drop an unavailable `organize.toml` if the previous backup included it, snapshot SQLite online into a verified `DELETE`-mode copy, and stage and validate `latest` locally before rotating it to `previous`. `reddit-saved-restore` verifies the LaunchAgent plist targets `--state`, stages all replacements beside their destinations with rollback on mid-publish failure, and intentionally leaves the LaunchAgent stopped if rollback fails so scheduled runs cannot touch half-restored state.
-- **Safe, consolidated notifications:** `reddit-saved-schedule` sends at most one Notification Center alert per notable run *after* releasing `schedule.lock`, passing title, subtitle, and message to `osascript -` via `on run argv` (never interpolating text into AppleScript) with a timeout and non-fatal error logging. Consolidating alerts and staying silent on idle runs, no-progress lock deferrals, and repeated cooldown ticks keeps hourly scheduling unobtrusive.
+- **Validated backups & rollback-safe restore:** Backups defer while any `media.pending != 0` row exists, refuse to drop an unavailable `organize.toml` if the previous backup included it, snapshot SQLite online into a verified `DELETE`-mode copy, and stage and validate `latest` locally before rotating it to `previous`. `reddit-saved-restore` verifies the LaunchAgent plist targets `--state`, refuses to overwrite existing targets without `--force`, stages all replacements beside their destinations with rollback on mid-publish failure, and intentionally leaves the LaunchAgent stopped if rollback fails so scheduled runs cannot touch half-restored state.
+- **Safe, consolidated notifications:** `reddit-saved-schedule` sends at most one Notification Center alert per notable run *after* releasing `schedule.lock` (opt-out via `--no-notify` in `reddit-saved-schedule` and `./install`), passing title, subtitle, and message to `osascript -` via `on run argv` (never interpolating text into AppleScript) with a timeout and non-fatal error logging. Consolidating alerts and staying silent on idle runs, no-progress lock deferrals, and repeated cooldown ticks keeps hourly scheduling unobtrusive.
 
 ### Exit Code Semantics Between Downloader, Scheduler, and `launchd`
 
@@ -163,7 +165,7 @@ Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes 
 
 Subprocess tests run scripts with pytest's active interpreter so tests never silently execute under a different system `python3`, and changes are verified against both the active Python interpreter and the documented Python 3.11 minimum. [tests/conftest.py](tests/conftest.py) stubs `gallery-dl`, `yt-dlp`, `ffmpeg`, and `osascript` on `PATH` so test runs make no network requests and emit no live Notification Center banners. [tests/test_capture_js.py](tests/test_capture_js.py) tests `reddit-saved-capture.js` syntax, shared constants, and HUD flows via macOS JavaScriptCore (`jsc`) without introducing a Node/npm toolchain.
 
-## 5. Cross-Component Contracts
+## 4. Cross-Component Contracts
 
 | Contract | Source of Truth | Dependent Components | What Must Stay Aligned |
 | --- | --- | --- | --- |
