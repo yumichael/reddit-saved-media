@@ -232,7 +232,7 @@ storageMap.set(targetKey, JSON.stringify({
   savedAt: "2026-12-20T00:00:00.000Z",
 }));
 
-// Seed two initial posts: slot 0 complete image, slot 1 incomplete crosspost, slot 2 incomplete video.
+// Seed three initial posts: slot 0 complete image, slots 1-2 incomplete crossposts.
 feed.append(makePostCard({
   "post-id": "t3_newtop",
   "permalink": "/r/origami/comments/newtop/new_top/",
