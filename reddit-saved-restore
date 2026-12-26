@@ -127,22 +127,28 @@ def _reserve_backup_slot(path):
         return Path(slot.name)
 
 
-def _check_unique_destinations(plan):
+def _check_unique_destinations(plan, state=None):
     seen = {}
+    locked = set()
+    if state is not None:
+        resolved_state = state.resolve()
+        locked = {resolved_state / "run.lock", resolved_state / "schedule.lock"}
     for label, _, dest, _ in plan:
         key = dest.parent.resolve() / dest.name
+        if key in locked:
+            raise ValueError(f"Restore destination for {label} cannot overwrite state lock file: {dest}")
         if key in seen:
             raise ValueError(f"Duplicate restore destination for {seen[key]} and {label}: {dest}")
         seen[key] = label
 
 
-def _publish_staged_files(plan, force):
+def _publish_staged_files(plan, force, *, state=None):
     """Recheck overwrites, stage all replacements beside targets, and publish with full rollback on error.
 
     Each plan entry is (label, source_path, destination_path, mode).
     Caller must hold schedule.lock and run.lock.
     """
-    _check_unique_destinations(plan)
+    _check_unique_destinations(plan, state=state)
     existing = [dest for _, _, dest, _ in plan if _path_exists_strict(dest)]
     if existing and not force:
         joined = ", ".join(str(p) for p in existing)
@@ -217,7 +223,10 @@ def _publish_staged_files(plan, force):
             sc_bak.unlink(missing_ok=True)
     finally:
         for _, staged_path, _ in staged_items:
-            staged_path.unlink(missing_ok=True)
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _verify_sqlite_archive_and_export_index(archive_path, staging_dir):
@@ -279,16 +288,23 @@ def _read_plist_paths(plist):
     try:
         with plist.open("rb") as f:
             data = plistlib.load(f)
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        return {}
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+        raise OSError(f"Could not read LaunchAgent plist ({plist}): {error}") from error
     prog_args = data.get("ProgramArguments")
-    if not isinstance(prog_args, list):
-        return {}
+    if not isinstance(prog_args, list) or not prog_args:
+        raise OSError(f"LaunchAgent plist is missing valid ProgramArguments: {plist}")
     extracted = {}
     flags = {"--state": "state", "--inbox": "inbox", "--queue": "queue", "--mapping": "mapping"}
     for idx, token in enumerate(prog_args):
+        if not isinstance(token, str):
+            continue
         if token in flags and idx + 1 < len(prog_args) and isinstance(prog_args[idx + 1], str):
             extracted[flags[token]] = Path(prog_args[idx + 1]).expanduser().absolute()
+        elif "=" in token:
+            flag, value = token.split("=", 1)
+            if flag in flags and value:
+                extracted[flags[flag]] = Path(value).expanduser().absolute()
+    extracted.setdefault("state", DEFAULT_STATE.expanduser().absolute())
     return extracted
 
 
@@ -438,10 +454,12 @@ def _rebase_restored_paths_json(staged_paths_file, args, mapping, local_paths):
     if args.queue is not None:
         updated["queue"] = str(args.queue.expanduser().absolute())
     if args.skip_mapping:
-        if args.mapping is not None or args.inbox is not None:
+        if args.mapping is not None:
             updated["mapping"] = str(mapping)
         elif local_paths is not None:
             updated["mapping"] = str(local_paths["mapping"].expanduser().absolute())
+        else:
+            updated["mapping"] = str(mapping)
     else:
         updated["mapping"] = str(mapping)
     if updated != raw:
@@ -513,7 +531,7 @@ def _cmd_restore_backup(args):
             else:
                 plan.append((name, staging / name, state / name, 0o600))
         plan.append(("media-metadata.jsonl", staging / "media-metadata.jsonl", state / "media-metadata.jsonl", 0o600))
-        _check_unique_destinations(plan)
+        _check_unique_destinations(plan, state=state)
 
         existing = [dest for _, _, dest, _ in plan if _path_exists_strict(dest)]
         print(f"Verified backup: {zip_path}")
@@ -557,7 +575,7 @@ def _cmd_restore_backup(args):
         }
 
         def _apply_restore():
-            _publish_staged_files(plan, force=args.force)
+            _publish_staged_files(plan, force=args.force, state=state)
             print(f"Restored {len(plan)} file(s) from {zip_path.name} (including media-metadata.jsonl).")
             return 0
 
@@ -947,7 +965,7 @@ def _cmd_rebuild(args):
                 ("archive.sqlite3", staged_db, target_archive, 0o600),
                 ("media-metadata.jsonl", staged_index, target_index, 0o600),
             ]
-            _publish_staged_files(plan, force=args.force)
+            _publish_staged_files(plan, force=args.force, state=state)
         extra = f" and seeded from {len(loaded_captures)} capture(s)" if loaded_captures else ""
         print(f"Rebuilt {target_archive} with {len(records)} media item(s){extra} and refreshed media-metadata.jsonl.")
         return 0

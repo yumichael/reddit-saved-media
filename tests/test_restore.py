@@ -321,7 +321,7 @@ def test_restore_backup_verifies_sha256_respects_force_locks_and_rejects_bad_zip
     assert res_rel_toml.returncode == 1
     assert "must be absolute" in res_rel_toml.stderr
 
-    # Duplicate destination paths (e.g. --mapping pointing to archive.sqlite3) are rejected upfront.
+    # Duplicate destination paths and state lock files are rejected upfront.
     res_dup_dest = subprocess.run(
         [
             RESTORE_SCRIPT, "backup", "--force", "--no-launchagent",
@@ -332,6 +332,17 @@ def test_restore_backup_verifies_sha256_respects_force_locks_and_rejects_bad_zip
     )
     assert res_dup_dest.returncode == 1
     assert "Duplicate restore destination" in res_dup_dest.stderr
+
+    res_lock_dest = subprocess.run(
+        [
+            RESTORE_SCRIPT, "backup", "--force", "--no-launchagent",
+            "--state", target_state, "--inbox", workspace["inbox"],
+            "--mapping", target_state / "run.lock",
+        ],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_lock_dest.returncode == 1
+    assert "cannot overwrite state lock file" in res_lock_dest.stderr
 
 
 def test_restore_launchagent_lifecycle_locks_before_bootout_and_requires_plist(tmp_path, monkeypatch):
@@ -362,12 +373,19 @@ def test_restore_launchagent_lifecycle_locks_before_bootout_and_requires_plist(t
         restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
     assert [cmd[1] for cmd in calls] == ["print"]
 
-    # 3. Loaded LaunchAgent managing a DIFFERENT --state is left untouched (no bootout/bootstrap).
+    # 3. Corrupt plist aborts cleanly BEFORE calling bootout.
+    calls.clear()
+    plist.write_text("not a valid plist", encoding="utf-8")
+    with pytest.raises(OSError, match="Could not read LaunchAgent plist"):
+        restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
+    assert [cmd[1] for cmd in calls] == ["print"]
+
+    # 4. Loaded LaunchAgent managing a DIFFERENT --state (including --state=... syntax) is left untouched.
     calls.clear()
     other_state = tmp_path / "other-state"
     plist.write_bytes(plistlib.dumps({
         "Label": restore_mod.LABEL,
-        "ProgramArguments": ["/bin/reddit-saved-schedule", "--state", str(other_state)],
+        "ProgramArguments": ["/bin/reddit-saved-schedule", f"--state={other_state}"],
     }))
     rc_other = restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
     assert rc_other == 0
@@ -517,6 +535,34 @@ def test_restore_preflight_schema_index_overwrite_rollback_and_path_rebasing(wor
     assert dst_a.read_bytes() == b"old-archive"
     assert dst_journal.read_bytes() == b"old-journal"
     assert dst_b.read_bytes() == b"old-mapping"
+
+    # RollbackError is preserved even if staged-file cleanup unlink() also fails (e.g. read-only volume).
+    real_unlink = Path.unlink
+
+    def fail_publish_and_rollback(self, target):
+        if Path(target) == dst_b and not self.name.startswith(".organize.toml.bak-"):
+            raise OSError("simulated publish failure")
+        if Path(target) == dst_a and self.name.startswith(".archive.sqlite3.bak-"):
+            raise OSError("simulated rollback failure")
+        return real_replace(self, target)
+
+    def fail_staged_unlink(self, *args, **kwargs):
+        if self.name.startswith(".organize.toml-") or self.name.startswith(".archive.sqlite3-"):
+            raise OSError("simulated read-only unlink failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "replace", fail_publish_and_rollback)
+    monkeypatch.setattr(Path, "unlink", fail_staged_unlink)
+    with pytest.raises(restore_mod.RollbackError, match="rollback failed"):
+        restore_mod._publish_staged_files(
+            [
+                ("archive.sqlite3", src_a, dst_a, 0o600),
+                ("organize.toml", src_b, dst_b, 0o600),
+            ],
+            force=True,
+        )
+    monkeypatch.setattr(Path, "replace", real_replace)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
 
     # 6. Backup omitting picture-only-posts.txt prints a clear notice when a local copy exists.
     no_pic_zip = workspace["tmp"] / "no-pic.zip"
