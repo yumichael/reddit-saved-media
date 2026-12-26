@@ -1,5 +1,6 @@
 """Tests for reddit-saved-download planning, archiving, retries, and backoff."""
 
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -723,3 +724,33 @@ def test_dry_run_is_archive_aware_read_only_and_lock_free(workspace, stub_tools)
         assert "Could not read archive for dry-run" in res_perm.stdout
     finally:
         locked_state.chmod(0o700)
+
+
+def test_set_up_archive_enforces_delete_journal_mode_and_dry_run_creates_no_sidecars(workspace, stub_tools):
+    db_path = workspace["state"] / "archive.sqlite3"
+    # Simulate an external SQLite client flipping archive.sqlite3 to WAL mode.
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO probe VALUES (1)")
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    # set_up_archive() resets the database back to DELETE journal mode cleanly.
+    with closing(dl_mod.set_up_archive(workspace["state"])) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+
+    assert not (workspace["state"] / "archive.sqlite3-wal").exists()
+    assert not (workspace["state"] / "archive.sqlite3-shm").exists()
+
+    # Subsequent --dry-run leaves no -wal/-shm sidecars behind.
+    cap = workspace["inbox"] / "reddit-saved-2026-12-24T12-00-00-000Z.json"
+    cap.write_text(make_capture_json([make_post_data("p1", feed_index=0)]), encoding="utf-8")
+    res = subprocess.run(
+        [DOWNLOAD_SCRIPT, "--dry-run", "--state", workspace["state"], cap],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not (workspace["state"] / "archive.sqlite3-wal").exists()
+    assert not (workspace["state"] / "archive.sqlite3-shm").exists()

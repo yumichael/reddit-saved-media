@@ -201,19 +201,27 @@ def resolve_crosspost(post, by_id, visited=frozenset(), *, _cache_ids=frozenset(
 
 def set_up_archive(state):
     db = sqlite3.connect(state / "archive.sqlite3")
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS media "
-        "(post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, "
-        "PRIMARY KEY (post_id, item))"
-    )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS failures "
-        "(post_id TEXT, item INTEGER, attempts INTEGER NOT NULL, PRIMARY KEY (post_id, item))"
-    )
-    db.execute("CREATE TABLE IF NOT EXISTS unresolved_posts (post_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
-    db.execute("CREATE TABLE IF NOT EXISTS resolved_sources (post_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
-    create_coverage_tables(db)
-    metadata.create_tables(db)
+    try:
+        # Keep DELETE journal mode so ?mode=ro readers (status, dry-run, schedule, backup)
+        # never create -wal/-shm sidecars or require write access to the state directory.
+        if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
+            db.execute("PRAGMA journal_mode=DELETE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS media "
+            "(post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, "
+            "PRIMARY KEY (post_id, item))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS failures "
+            "(post_id TEXT, item INTEGER, attempts INTEGER NOT NULL, PRIMARY KEY (post_id, item))"
+        )
+        db.execute("CREATE TABLE IF NOT EXISTS unresolved_posts (post_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS resolved_sources (post_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
+        create_coverage_tables(db)
+        metadata.create_tables(db)
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
