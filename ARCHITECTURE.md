@@ -4,15 +4,37 @@
 
 This document records the load-bearing goals, constraints, couplings, and design choices in Reddit Saved Media so future changes do not break user expectations or silently violate cross-file contracts.
 
-The document is organized into three levels, from highest-level intent to implementation mechanics:
+The document is organized into four levels, from highest-level purpose down to implementation mechanics:
 
 1. **Meta:** How to maintain this document and what belongs in it.
-2. **User Goals & Behavioral Expectations:** What the user expects the application to do and never regress on, independent of internal implementation details.
-3. **Implementation:** External constraints, cross-file couplings, and concrete design choices that realize those goals.
+2. **Problem, Motivation, & Desired End Result:** What problem the user is solving, why an application is needed, and what outcome the user expects—completely independent of how the application or its data is designed.
+3. **User-Visible Behavior & Guarantees:** Concrete user-facing workflows, controls, and behavioral invariants that must never regress.
+4. **Implementation:** External constraints, cross-file couplings, and concrete design choices that realize those guarantees.
 
 **Scope rule:** Record a decision here only if it can be described without referencing a specific internal function name from this repository (references to files, CLI commands, schema or config keys, and external tools or OS interfaces are fine). Details tied to a single internal function belong in code comments or tests.
 
-## 2. User Goals & Behavioral Expectations
+## 2. Problem, Motivation, & Desired End Result
+
+### The Problem
+
+The user saves Reddit posts containing images, GIFs, multi-item galleries, videos, and crossposts over time and wants a permanent, original-quality, locally browsable media library stored in macOS Finder and synced to cloud storage—independent of posts later being deleted, removed, or buried in Reddit's Saved list.
+
+### Why an Application Is Needed
+
+- **Reddit has no media archive or sync:** Manually saving media post-by-post is tedious and breaks down on multi-item galleries, crossposts, and videos whose audio and video streams are delivered separately.
+- **Easy to miss posts silently:** Reddit's Saved page loads dynamically as you scroll and interleaves non-post items, making it easy to stop scrolling too early and leave an unnoticed gap in saved history.
+- **Manual sorting conflicts with deduplication:** Once downloaded files are renamed, sorted into topic folders, or deleted in Finder, a naive downloader would lose track of what was already fetched and download duplicates.
+- **Fragile local state and transient failures:** Rate limits, temporary network or host failures, unmounted cloud drives, and machine migrations can easily cause lost downloads, corrupted state, or stalled runs without deliberate tracking and recovery.
+
+### Desired End Result
+
+- **Minimal manual effort with high confidence:** The user occasionally scrolls through their Reddit Saved page in a browser and hands off a capture, with clear feedback confirming they scrolled far enough to cover everything since the last capture and loud warnings if anything looks incomplete.
+- **Automatic, faithful local archiving:** Newly saved images, GIFs, galleries, and videos appear automatically in the background on macOS at original quality (with video audio preserved by default, and silent only when explicitly overridden), carrying descriptive filenames and Finder creation dates ordered from oldest-saved to newest-saved.
+- **Freedom to organize or delete:** The user can move, sort into personal subreddit-based folders, or delete downloaded files without ever triggering duplicate downloads or losing their personal folder-mapping annotations.
+- **Quiet visibility and effortless recovery:** Background work stays quiet when idle or waiting, alerts the user concisely when captures finish or need attention, allows health inspection and retries at any time, and can be restored or reconstructed cleanly on the same or a new Mac.
+- **Private and low-maintenance:** Background downloads never require Reddit account credentials, no personal data or Reddit identities enter version control, and the tool remains simple and focused on a single user.
+
+## 3. User-Visible Behavior & Guarantees
 
 ### Ownership, Privacy, & Simplicity
 
@@ -47,7 +69,7 @@ The document is organized into three levels, from highest-level intent to implem
 - **Safe manual organizing:** `reddit-saved-organize` moves only tracked files into existing subfolders under the configured `root`, preserves Finder creation dates across volumes, never overwrites existing files, and re-organizes previously organized files moved back into `Media Queue`.
 - **Verified backups & rollback-safe restore:** Completed state backs up automatically to `Backup/reddit-saved-media-latest.zip` with SHA-256 verification and a validated `previous` copy. `reddit-saved-restore` verifies everything before touching live files, refuses to overwrite existing files unless `--force` is passed, rolls back on mid-restore failure, and provides a filename-based `rebuild` path if all backups are lost.
 
-## 3. Implementation: External Constraints, Couplings, & Design Choices
+## 4. Implementation: External Constraints, Couplings, & Design Choices
 
 ### External Constraints
 
