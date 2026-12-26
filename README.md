@@ -1,6 +1,6 @@
 # Reddit Saved Media
 
-Capture the Reddit Saved posts you scroll through in Chrome and queue their source media in Finder. This is a macOS workflow for manually capturing the listing as validated Capture Contract v1 JSON and automatically processing the resulting local captures. The downloader reads source URLs from the capture without sending your Reddit login cookies or OAuth credentials.
+Capture the Reddit Saved posts you scroll through in Chrome and queue their source media in Finder. This is a macOS workflow for manually capturing the listing as validated Capture Contract v1 JSON and automatically processing the resulting local captures. The downloader reads source URLs from the capture without sending your Reddit login cookies or OAuth credentials. For internal invariants, cross-file couplings, and load-bearing design decisions, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Install on macOS
 
@@ -16,7 +16,9 @@ The personal inbox, queue, and organizer mapping live under your existing `~/gdr
 ./install
 ```
 
-The installer copies the runtime scripts to `~/Library/Application Support/Reddit Saved Media/bin`, persists the configured paths in `paths.json`, renders the LaunchAgent template, and loads it for your macOS account. The job checks the inbox at :15 past each hour and on load. Rerun the installer to update the scripts while preserving the download archive. Use `./install --inbox PATH --queue PATH --mapping PATH` for different locations. Custom parent directories must exist. The installer creates a blank personal mapping if one is missing. The `--no-load` option installs the files without starting the agent, and `--no-notify` disables macOS Notification Center alerts from the scheduled agent.
+The installer copies the runtime scripts to the `bin/` subfolder of the state directory, persists the configured paths in `paths.json`, renders the LaunchAgent template, and loads it for your macOS account. The state directory defaults to `~/Library/Application Support/Reddit Saved Media`. If you install with `--state PATH`, pass the same option to manual commands so they use the same archive. The job checks the inbox at :15 past each hour and on load. Use `./install --inbox PATH --queue PATH --mapping PATH` for different locations. Custom parent directories must exist. The installer creates a blank personal mapping if one is missing. The `--no-load` option installs the files without starting the agent, and `--no-notify` disables macOS Notification Center alerts from the scheduled agent.
+
+**When updating the scripts, repeat your custom installation flags.** Each run of `./install` writes fresh settings. Repeat any custom `--state`, `--inbox`, `--queue`, and `--mapping` values to keep using the same archive and folders. Repeat `--no-notify` to keep alerts disabled. If you install from a Python virtual environment, keep it available or reinstall from a persistent Python installation before removing it.
 
 ## Capture your Saved list
 
@@ -29,7 +31,7 @@ The collector records post metadata, source links, capture time, and continuity 
 
 ## Automatic processing and coverage tracking
 
-The LaunchAgent processes pending `reddit-saved-*.json` files in `~/gdrive/Reddit Saved Media/Captures` oldest-first. Every post not already in `archive.sqlite3` is queued automatically, and completed captures are moved to `~/gdrive/Reddit Saved Media/Captures/Processed`.
+The LaunchAgent processes pending `reddit-saved-*.json` files in `~/gdrive/Reddit Saved Media/Captures` in filename order. Keep the collector's original filenames to preserve oldest-first processing. Every post not already in `archive.sqlite3` is queued automatically, and completed captures are moved to `~/gdrive/Reddit Saved Media/Captures/Processed`.
 
 To trigger a run immediately after dropping a capture into the inbox:
 
@@ -59,7 +61,7 @@ The default queue is `~/gdrive/Reddit Saved Media/Media Queue`. Organize files w
 r_origami u_example posted-2026-11-17 id-abc123 item-03of05 downloaded-2026-12-24 image-2424x2424 Folded vespa.jpg
 ```
 
-The first seven fields have no spaces. Use `filename.split(" ", 7)` in Python to get those fields and the remaining title. `u_[deleted]` and `u_[unknown]` distinguish a Reddit deleted-author marker from an absent author. Post and download dates are UTC. Filenames are capped at 210 UTF-8 bytes on grapheme-cluster boundaries. The full title, permalink, sources, capture time, and available media properties are in the local `media-metadata.jsonl` export.
+The first seven fields have no spaces. Use `filename.split(" ", 7)` in Python to get those fields and the remaining title. `u_[deleted]` and `u_[unknown]` distinguish a Reddit deleted-author marker from an absent author. Post and download dates are UTC. Filenames are capped at 210 UTF-8 bytes, with best-effort preservation of grapheme clusters during title truncation. The full title, permalink, sources, capture time, and available media properties are in the local `media-metadata.jsonl` export.
 
 ## Organize the queue manually
 
