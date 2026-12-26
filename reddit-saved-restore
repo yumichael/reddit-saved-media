@@ -843,6 +843,8 @@ def _scan_media_files(scan_dirs, queue):
 def _build_rebuilt_archive(staging_dir, records, loaded_captures):
     db_path = staging_dir / "archive.sqlite3"
     with closing(sqlite3.connect(db_path)) as db:
+        # Keep DELETE journal mode so ?mode=ro readers never create -wal/-shm sidecars.
+        db.execute("PRAGMA journal_mode=DELETE")
         db.execute(
             "CREATE TABLE media "
             "(post_id TEXT, item INTEGER, filename TEXT NOT NULL, pending INTEGER NOT NULL, "
