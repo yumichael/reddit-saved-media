@@ -32,9 +32,9 @@ from reddit_saved_config import (
     DEFAULT_MAPPING,
     DEFAULT_QUEUE,
     DEFAULT_STATE,
+    PATHS_FILE,
     configured_paths,
 )
-from reddit_saved_fs import atomic_write
 import reddit_saved_metadata as metadata
 
 
@@ -101,8 +101,8 @@ def _bootstrap_agent(domain, plist, retries=5, initial_delay=0.2):
         delay *= 2
 
 
-def _stage_and_replace_file(source, destination, mode=0o600):
-    """Copy source to a temp file beside destination, fsync, and replace atomically."""
+def _stage_beside_destination(source, destination, mode=0o600):
+    """Copy source into an fsynced temporary file beside destination and return its Path."""
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}-", delete=False) as output:
         temporary = Path(output.name)
         try:
@@ -111,35 +111,120 @@ def _stage_and_replace_file(source, destination, mode=0o600):
             output.flush()
             os.fsync(output.fileno())
             os.chmod(temporary, mode)
-            output.close()
-            temporary.replace(destination)
-        finally:
+        except BaseException:
             temporary.unlink(missing_ok=True)
+            raise
+    return temporary
 
 
-def _clear_sqlite_sidecars(archive_path):
-    for suffix in ("-journal", "-wal", "-shm"):
-        Path(f"{archive_path}{suffix}").unlink(missing_ok=True)
+def _reserve_backup_slot(path):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.bak-", delete=False) as slot:
+        return Path(slot.name)
 
 
-def _verify_sqlite_archive(path):
-    """Verify an extracted or rebuilt archive.sqlite3 with quick_check and return summary counts."""
-    uri = f"{path.resolve().as_uri()}?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
-        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-            raise sqlite3.DatabaseError(f"Archive failed SQLite quick_check: {path}")
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        if "media" not in tables:
-            raise sqlite3.DatabaseError(f"Archive is missing required 'media' table: {path}")
-        published = db.execute("SELECT COUNT(*) FROM media WHERE pending = 0").fetchone()[0]
-        pending = db.execute("SELECT COUNT(*) FROM media WHERE pending != 0").fetchone()[0]
-        failures = db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] if "failures" in tables else 0
-        gaps = db.execute("SELECT COUNT(*) FROM coverage_gaps").fetchone()[0] if "coverage_gaps" in tables else 0
-        top = None
-        if "coverage_state" in tables:
-            row = db.execute("SELECT latest_top_post_id FROM coverage_state WHERE id = 1").fetchone()
-            if row:
-                top = row[0]
+def _publish_staged_files(plan, force):
+    """Recheck overwrites, stage all replacements beside targets, and publish with full rollback on error.
+
+    Each plan entry is (label, source_path, destination_path, mode).
+    Caller must hold schedule.lock and run.lock.
+    """
+    existing = [dest for _, _, dest, _ in plan if _path_exists_strict(dest)]
+    if existing and not force:
+        joined = ", ".join(str(p) for p in existing)
+        raise OSError(f"Refusing to overwrite existing file(s) without --force: {joined}")
+
+    for label, _, dest, _ in plan:
+        if not dest.parent.is_dir():
+            raise OSError(f"Destination parent folder is unavailable for {label}: {dest.parent}")
+        if dest.is_dir() and not dest.is_symlink():
+            raise OSError(f"Destination path is a directory, not a file: {dest}")
+
+    staged_items = []
+    swapped = []
+    sidecar_backups = []
+    try:
+        # Phase A: stage and fsync every replacement file before touching any live file or SQLite sidecar.
+        for label, src, dest, mode in plan:
+            staged_items.append((label, _stage_beside_destination(src, dest, mode=mode), dest))
+
+        # Phase B: swap in each staged file while preserving previous targets and SQLite sidecars for rollback.
+        for label, staged_path, dest in staged_items:
+            backup_path = None
+            if _path_exists_strict(dest):
+                backup_path = _reserve_backup_slot(dest)
+                try:
+                    dest.rename(backup_path)
+                except BaseException:
+                    backup_path.unlink(missing_ok=True)
+                    raise
+            swapped.append((dest, backup_path))
+
+            if label == "archive.sqlite3":
+                for suffix in ("-journal", "-wal", "-shm"):
+                    sidecar = Path(f"{dest}{suffix}")
+                    if _path_exists_strict(sidecar):
+                        sc_bak = _reserve_backup_slot(sidecar)
+                        try:
+                            sidecar.rename(sc_bak)
+                        except BaseException:
+                            sc_bak.unlink(missing_ok=True)
+                            raise
+                        sidecar_backups.append((sidecar, sc_bak))
+
+            staged_path.replace(dest)
+    except BaseException:
+        for dest, backup_path in reversed(swapped):
+            try:
+                if backup_path is not None:
+                    backup_path.replace(dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for sidecar, sc_bak in reversed(sidecar_backups):
+            try:
+                if _path_exists_strict(sc_bak):
+                    sc_bak.replace(sidecar)
+            except OSError:
+                pass
+        raise
+    else:
+        for _, backup_path in swapped:
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
+        for _, sc_bak in sidecar_backups:
+            sc_bak.unlink(missing_ok=True)
+    finally:
+        for _, staged_path, _ in staged_items:
+            staged_path.unlink(missing_ok=True)
+
+
+def _verify_sqlite_archive_and_export_index(archive_path, staging_dir):
+    """Verify SQLite quick_check + schema compatibility on a staged copy and generate media-metadata.jsonl."""
+    check_copy = staging_dir / ".archive-verify.sqlite3"
+    shutil.copyfile(archive_path, check_copy)
+    try:
+        with closing(sqlite3.connect(check_copy)) as db:
+            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise sqlite3.DatabaseError(f"Archive failed SQLite quick_check: {archive_path}")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "media" not in tables:
+                raise sqlite3.DatabaseError(f"Archive is missing required 'media' table: {archive_path}")
+            metadata.create_tables(db)
+            metadata.export_index(db, staging_dir)
+            published = db.execute("SELECT COUNT(*) FROM media WHERE pending = 0").fetchone()[0]
+            pending = db.execute("SELECT COUNT(*) FROM media WHERE pending != 0").fetchone()[0]
+            failures = db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] if "failures" in tables else 0
+            gaps = db.execute("SELECT COUNT(*) FROM coverage_gaps").fetchone()[0] if "coverage_gaps" in tables else 0
+            top = None
+            if "coverage_state" in tables:
+                row = db.execute("SELECT latest_top_post_id FROM coverage_state WHERE id = 1").fetchone()
+                if row:
+                    top = row[0]
+    finally:
+        check_copy.unlink(missing_ok=True)
+        for suffix in ("-journal", "-wal", "-shm"):
+            Path(f"{check_copy}{suffix}").unlink(missing_ok=True)
     return {
         "published_media": published,
         "pending_media": pending,
@@ -168,34 +253,114 @@ def _acquire_exclusive_locks(state):
     return stack
 
 
-def _resolve_backup_zip(args, state):
-    if args.backup_zip is not None:
-        return args.backup_zip.expanduser().absolute()
-    inbox = args.inbox.expanduser().absolute() if args.inbox is not None else None
-    if inbox is None:
-        try:
-            inbox = configured_paths(state)["inbox"].expanduser().absolute()
-        except ValueError:
-            inbox = DEFAULT_INBOX.expanduser().absolute()
-    filename = backup.PREVIOUS if args.previous else backup.LATEST
-    return inbox.parent / "Backup" / filename
+def _run_under_locks_and_launchagent(state, launchagents, manage_launchagent, callback):
+    """Acquire both locks first, stop LaunchAgent (if loaded and restartable), run callback, release locks, restart."""
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{LABEL}"
+    plist = launchagents / f"{LABEL}.plist"
+    was_loaded = False
+    callback_rc = 1
 
+    locks = _acquire_exclusive_locks(state)
+    if locks is None:
+        return PENDING
 
-def _resolve_mapping_path(args, state, backup_zip=None):
-    if args.mapping is not None:
-        return args.mapping.expanduser().absolute()
-    if args.inbox is not None:
-        return args.inbox.expanduser().absolute().parent / DEFAULT_MAPPING.name
     try:
-        return configured_paths(state)["mapping"].expanduser().absolute()
+        with locks:
+            if manage_launchagent and sys.platform == "darwin":
+                if _launchagent_loaded(service):
+                    if not plist.is_file():
+                        raise OSError(
+                            f"LaunchAgent {service} is loaded, but its plist is missing ({plist}); "
+                            f"run ./install before restoring."
+                        )
+                    subprocess.run([LAUNCHCTL, "bootout", service], check=True)
+                    was_loaded = True
+                    print(f"Stopped LaunchAgent: {service}")
+            callback_rc = callback()
+    finally:
+        if was_loaded:
+            try:
+                _bootstrap_agent(domain, plist)
+                print(f"Restarted LaunchAgent: {service}")
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"ERROR: Could not restart LaunchAgent {service}: {error}", file=sys.stderr)
+                if callback_rc == 0:
+                    callback_rc = 1
+    return callback_rc
+
+
+def _load_local_paths_if_present(state):
+    """Return configured paths if state/paths.json exists and is valid, or None if absent/invalid."""
+    if not _path_exists_strict(state / PATHS_FILE):
+        return None
+    try:
+        return configured_paths(state)
     except ValueError:
-        if backup_zip is not None and backup_zip.parent.name == "Backup":
-            return backup_zip.parent.parent / DEFAULT_MAPPING.name
-        return DEFAULT_MAPPING.expanduser().absolute()
+        return None
+
+
+def _resolve_backup_targets(args, state):
+    """Resolve backup ZIP path, mapping destination, and existing local configured paths."""
+    local_paths = _load_local_paths_if_present(state)
+
+    if args.backup_zip is not None:
+        zip_path = args.backup_zip.expanduser().absolute()
+    else:
+        if args.inbox is not None:
+            inbox = args.inbox.expanduser().absolute()
+        elif local_paths is not None:
+            inbox = local_paths["inbox"].expanduser().absolute()
+        else:
+            inbox = DEFAULT_INBOX.expanduser().absolute()
+        filename = backup.PREVIOUS if args.previous else backup.LATEST
+        zip_path = inbox.parent / "Backup" / filename
+
+    if args.mapping is not None:
+        mapping = args.mapping.expanduser().absolute()
+    elif args.inbox is not None:
+        explicit_inbox = args.inbox.expanduser().absolute()
+        if local_paths is not None and explicit_inbox.resolve() == local_paths["inbox"].expanduser().resolve():
+            mapping = local_paths["mapping"].expanduser().absolute()
+        else:
+            mapping = explicit_inbox.parent / DEFAULT_MAPPING.name
+    elif local_paths is not None:
+        mapping = local_paths["mapping"].expanduser().absolute()
+    elif args.backup_zip is not None and zip_path.parent.name == "Backup":
+        mapping = zip_path.parent.parent / DEFAULT_MAPPING.name
+    else:
+        mapping = DEFAULT_MAPPING.expanduser().absolute()
+
+    return zip_path, mapping, local_paths
+
+
+def _rebase_restored_paths_json(staged_paths_file, args, mapping, zip_path, local_paths):
+    """Keep restored paths.json consistent with explicitly selected target paths or --skip-mapping."""
+    raw = json.loads(staged_paths_file.read_text(encoding="utf-8"))
+    updated = dict(raw)
+    if args.inbox is not None:
+        updated["inbox"] = str(args.inbox.expanduser().absolute())
+    if args.queue is not None:
+        updated["queue"] = str(args.queue.expanduser().absolute())
+    if args.skip_mapping:
+        if args.mapping is not None:
+            updated["mapping"] = str(mapping)
+        elif local_paths is not None:
+            updated["mapping"] = str(local_paths["mapping"].expanduser().absolute())
+    else:
+        used_custom_mapping = (
+            args.mapping is not None
+            or args.inbox is not None
+            or (args.backup_zip is not None and local_paths is None and zip_path.parent.name == "Backup")
+        )
+        if used_custom_mapping:
+            updated["mapping"] = str(mapping)
+    if updated != raw:
+        staged_paths_file.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
 
 
 def _extract_and_verify_backup(zip_path, staging_dir):
-    """Verify backup manifest, member names, SHA-256 digests, and SQLite integrity into staging_dir."""
+    """Verify backup manifest, member names, SHA-256 digests, config syntax, and SQLite + index export."""
     manifest = backup.read_manifest(zip_path)
     if manifest is None:
         raise ValueError(f"Backup ZIP is missing, unreadable, or failed SHA-256 manifest verification: {zip_path}")
@@ -227,67 +392,40 @@ def _extract_and_verify_backup(zip_path, staging_dir):
             raw_paths = json.loads((staging_dir / "paths.json").read_text(encoding="utf-8"))
             if not isinstance(raw_paths, dict):
                 raise ValueError("expected a JSON object")
+            for key in ("inbox", "queue", "mapping"):
+                val = raw_paths.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"missing valid '{key}' path")
         except (OSError, ValueError) as error:
             raise ValueError(f"Backup paths.json is invalid JSON: {error}") from error
 
-    archive_summary = _verify_sqlite_archive(staging_dir / "archive.sqlite3")
+    archive_summary = _verify_sqlite_archive_and_export_index(staging_dir / "archive.sqlite3", staging_dir)
     return manifest, archive_summary
-
-
-def _run_with_launchagent_stopped(launchagents, manage_launchagent, callback):
-    """Stop the LaunchAgent if loaded, run callback(), and restart it in finally."""
-    domain = f"gui/{os.getuid()}"
-    service = f"{domain}/{LABEL}"
-    plist = launchagents / f"{LABEL}.plist"
-    was_loaded = False
-    if manage_launchagent and sys.platform == "darwin":
-        was_loaded = _launchagent_loaded(service)
-        if was_loaded:
-            subprocess.run([LAUNCHCTL, "bootout", service], check=True)
-            print(f"Stopped LaunchAgent: {service}")
-
-    callback_rc = 1
-    try:
-        callback_rc = callback()
-    finally:
-        if was_loaded:
-            if plist.is_file():
-                try:
-                    _bootstrap_agent(domain, plist)
-                    print(f"Restarted LaunchAgent: {service}")
-                except (OSError, subprocess.CalledProcessError) as error:
-                    print(f"ERROR: Could not restart LaunchAgent {service}: {error}", file=sys.stderr)
-                    if callback_rc == 0:
-                        callback_rc = 1
-            else:
-                print(
-                    f"WARNING: LaunchAgent {service} was stopped, but plist is missing ({plist}); "
-                    f"run ./install to reload it.",
-                    file=sys.stderr,
-                )
-    return callback_rc
 
 
 def _cmd_restore_backup(args):
     state = args.state.expanduser().absolute()
-    zip_path = _resolve_backup_zip(args, state)
-    mapping = _resolve_mapping_path(args, state, backup_zip=zip_path)
+    zip_path, mapping, local_paths = _resolve_backup_targets(args, state)
     launchagents = args.launchagents.expanduser().absolute()
 
     with tempfile.TemporaryDirectory(prefix="reddit-restore-stage-") as tmp:
         staging = Path(tmp)
         manifest, summary = _extract_and_verify_backup(zip_path, staging)
 
+        if "paths.json" in manifest["files"]:
+            _rebase_restored_paths_json(staging / "paths.json", args, mapping, zip_path, local_paths)
+
         plan = []
         for name in sorted(manifest["files"]):
             if name == "organize.toml":
                 if args.skip_mapping:
                     continue
-                plan.append((name, staging / name, mapping))
+                plan.append((name, staging / name, mapping, 0o600))
             else:
-                plan.append((name, staging / name, state / name))
+                plan.append((name, staging / name, state / name, 0o600))
+        plan.append(("media-metadata.jsonl", staging / "media-metadata.jsonl", state / "media-metadata.jsonl", 0o600))
 
-        existing = [dest for _, _, dest in plan if _path_exists_strict(dest)]
+        existing = [dest for _, _, dest, _ in plan if _path_exists_strict(dest)]
         print(f"Verified backup: {zip_path}")
         print(f"  Created at:    {manifest.get('created_at', 'unknown')}")
         print(
@@ -296,7 +434,7 @@ def _cmd_restore_backup(args):
             f"top post: {summary['latest_top_post_id'] or 'unset'}"
         )
         print(f"  Files ({len(plan)}):")
-        for name, _, dest in plan:
+        for name, _, dest, _ in plan:
             note = " [overwrite]" if _path_exists_strict(dest) else " [new]"
             print(f"    - {name} -> {dest}{note}")
 
@@ -311,33 +449,20 @@ def _cmd_restore_backup(args):
             print(f"Refusing to overwrite existing file(s) without --force: {joined}", file=sys.stderr)
             return 1
 
-        for name, _, dest in plan:
-            if name == "organize.toml" and not dest.parent.is_dir():
+        for label, _, dest, _ in plan:
+            if label == "organize.toml" and not dest.parent.is_dir():
                 print(f"Organizer mapping parent folder is unavailable: {dest.parent}", file=sys.stderr)
+                return 1
+            if dest.is_dir() and not dest.is_symlink():
+                print(f"Destination path is a directory, not a file: {dest}", file=sys.stderr)
                 return 1
 
         def _apply_restore():
-            locks = _acquire_exclusive_locks(state)
-            if locks is None:
-                return PENDING
-            with locks:
-                for name, src, dest in plan:
-                    if name == "archive.sqlite3":
-                        _clear_sqlite_sidecars(dest)
-                        _stage_and_replace_file(src, dest, mode=0o600)
-                        _clear_sqlite_sidecars(dest)
-                    elif name == "organize.toml":
-                        _stage_and_replace_file(src, dest, mode=0o600)
-                    else:
-                        atomic_write(dest, src.read_bytes(), 0o600)
-
-                with closing(sqlite3.connect(state / "archive.sqlite3")) as db:
-                    metadata.create_tables(db)
-                    metadata.export_index(db, state)
-            print(f"Restored {len(plan)} file(s) from {zip_path.name} and refreshed media-metadata.jsonl.")
+            _publish_staged_files(plan, force=args.force)
+            print(f"Restored {len(plan)} file(s) from {zip_path.name} (including media-metadata.jsonl).")
             return 0
 
-        return _run_with_launchagent_stopped(launchagents, not args.no_launchagent, _apply_restore)
+        return _run_under_locks_and_launchagent(state, launchagents, not args.no_launchagent, _apply_restore)
 
 
 def _parse_iso_date(text):
@@ -450,17 +575,20 @@ def parse_media_filename(name):
 
 
 def _collect_rebuild_scan_dirs(args, state):
-    queue = args.queue.expanduser().absolute() if args.queue is not None else None
-    mapping = args.mapping.expanduser().absolute() if args.mapping is not None else None
-    if queue is None or mapping is None:
-        try:
-            saved = configured_paths(state)
-        except ValueError:
-            saved = {"queue": DEFAULT_QUEUE, "mapping": DEFAULT_MAPPING}
-        if queue is None:
-            queue = saved["queue"].expanduser().absolute()
-        if mapping is None:
-            mapping = saved["mapping"].expanduser().absolute()
+    need_saved_queue = args.queue is None
+    need_saved_mapping = not args.scan_dirs and args.mapping is None
+    saved = configured_paths(state) if (need_saved_queue or need_saved_mapping) else None
+
+    queue = (
+        args.queue.expanduser().absolute()
+        if args.queue is not None
+        else saved["queue"].expanduser().absolute()
+    )
+    mapping = (
+        args.mapping.expanduser().absolute()
+        if args.mapping is not None
+        else (saved["mapping"].expanduser().absolute() if saved is not None else DEFAULT_MAPPING.expanduser().absolute())
+    )
 
     if args.scan_dirs:
         scan_dirs = [path.expanduser().absolute() for path in args.scan_dirs]
@@ -468,23 +596,28 @@ def _collect_rebuild_scan_dirs(args, state):
         if missing:
             raise OSError("Scan directory does not exist: " + ", ".join(str(p) for p in missing))
     else:
-        scan_dirs = []
-        if queue.is_dir():
-            scan_dirs.append(queue)
-        if mapping.is_file():
+        if not queue.is_dir():
+            raise OSError(
+                f"Configured media queue is unavailable: {queue} "
+                f"(mount it or pass explicit scan directories)."
+            )
+        scan_dirs = [queue]
+        if _path_exists_strict(mapping):
             try:
                 parsed = tomllib.loads(mapping.read_text(encoding="utf-8"))
-                root_raw = parsed.get("root", "")
-                if isinstance(root_raw, str) and root_raw.strip():
-                    root_dir = Path(root_raw).expanduser().absolute()
-                    if root_dir.is_dir():
-                        scan_dirs.append(root_dir)
-            except (OSError, ValueError):
-                pass
-        if not scan_dirs:
-            raise OSError(
-                "No existing media queue or organized root folder found; pass one or more scan directories explicitly."
-            )
+            except (OSError, ValueError) as error:
+                raise ValueError(f"Could not read organizer mapping ({mapping}): {error}") from error
+            root_raw = parsed.get("root", "")
+            if not isinstance(root_raw, str):
+                raise ValueError(f"Invalid 'root' value in organizer mapping ({mapping}).")
+            if root_raw.strip():
+                root_dir = Path(root_raw).expanduser().absolute()
+                if not root_dir.is_dir():
+                    raise OSError(
+                        f"Configured organized media root is unavailable: {root_dir} "
+                        f"(mount it or pass explicit scan directories)."
+                    )
+                scan_dirs.append(root_dir)
 
     deduped = []
     seen = set()
@@ -527,15 +660,19 @@ def _collect_capture_files(raw_paths):
     return deduped
 
 
+def _raise_walk_error(error):
+    raise error
+
+
 def _scan_media_files(scan_dirs, queue):
-    """Walk scan_dirs (without following symlinks) and parse matching media filenames."""
+    """Walk scan_dirs (without following symlinks, propagating traversal errors) and parse matching media filenames."""
     records = {}
     duplicates = []
     skipped = 0
     queue_resolved = queue.resolve() if queue.exists() else None
 
     for root_dir in scan_dirs:
-        for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False, onerror=_raise_walk_error):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             current_path = Path(current_root)
             for filename in sorted(filenames):
@@ -549,11 +686,7 @@ def _scan_media_files(scan_dirs, queue):
                 if details is None:
                     skipped += 1
                     continue
-                try:
-                    stat = file_path.stat()
-                except OSError:
-                    skipped += 1
-                    continue
+                stat = file_path.stat()
                 details["byte_count"] = stat.st_size
                 in_queue = queue_resolved is not None and _is_within(file_path, queue_resolved)
                 mtime_iso = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
@@ -578,7 +711,8 @@ def _scan_media_files(scan_dirs, queue):
     return records, duplicates, skipped
 
 
-def _build_rebuilt_archive(db_path, records, loaded_captures):
+def _build_rebuilt_archive(staging_dir, records, loaded_captures):
+    db_path = staging_dir / "archive.sqlite3"
     with closing(sqlite3.connect(db_path)) as db:
         db.execute(
             "CREATE TABLE media "
@@ -621,70 +755,80 @@ def _build_rebuilt_archive(db_path, records, loaded_captures):
 
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise sqlite3.DatabaseError("Rebuilt archive failed SQLite quick_check.")
-    return len(loaded_captures)
+        metadata.export_index(db, staging_dir)
+    return db_path, staging_dir / "media-metadata.jsonl"
+
+
+def _print_rebuild_summary(scan_dirs, records, duplicates, skipped, capture_count):
+    unique_posts = {post_id for post_id, _ in records}
+    organized_count = sum(1 for entry in records.values() if entry["organized"])
+    print("Rebuild scan summary:")
+    print(f"  Directories:   {', '.join(str(d) for d in scan_dirs)}")
+    print(f"  Media items:   {len(records)} ({len(unique_posts)} unique post(s), {organized_count} organized)")
+    print(f"  Duplicates:    {len(duplicates)}")
+    print(f"  Skipped files: {skipped}")
+    if capture_count:
+        print(f"  Captures:      {capture_count} capture JSON file(s) for post metadata & coverage seeding")
+    for (post_id, item), ignored_path, kept_path in duplicates[:10]:
+        print(f"  WARNING: duplicate ({post_id}, item {item}): ignored {ignored_path}, kept {kept_path}")
+    if len(duplicates) > 10:
+        print(f"  WARNING: ... and {len(duplicates) - 10} more duplicate(s)")
 
 
 def _cmd_rebuild(args):
     state = args.state.expanduser().absolute()
     launchagents = args.launchagents.expanduser().absolute()
-    scan_dirs, queue = _collect_rebuild_scan_dirs(args, state)
     capture_files = _collect_capture_files(args.captures) if args.captures else []
 
     # Validate capture files upfront and sort chronologically by captured_at before mutating anything.
     loaded_captures = [load_capture(cap_path) for cap_path in capture_files]
     loaded_captures.sort(key=lambda cap: (cap.captured_at, cap.path.name))
 
-    records, duplicates, skipped = _scan_media_files(scan_dirs, queue)
-    unique_posts = {post_id for post_id, _ in records}
-    organized_count = sum(1 for entry in records.values() if entry["organized"])
     target_archive = state / "archive.sqlite3"
-    archive_exists = _path_exists_strict(target_archive)
-
-    print("Rebuild scan summary:")
-    print(f"  Directories:   {', '.join(str(d) for d in scan_dirs)}")
-    print(f"  Media items:   {len(records)} ({len(unique_posts)} unique post(s), {organized_count} organized)")
-    print(f"  Duplicates:    {len(duplicates)}")
-    print(f"  Skipped files: {skipped}")
-    if capture_files:
-        print(f"  Captures:      {len(capture_files)} capture JSON file(s) for post metadata & coverage seeding")
-    for (post_id, item), ignored_path, kept_path in duplicates[:10]:
-        print(f"  WARNING: duplicate ({post_id}, item {item}): ignored {ignored_path}, kept {kept_path}")
-    if len(duplicates) > 10:
-        print(f"  WARNING: ... and {len(duplicates) - 10} more duplicate(s)")
-
-    if not records:
-        print("No Reddit Saved Media files matched in the scanned directories; aborting rebuild.", file=sys.stderr)
-        return 1
+    target_index = state / "media-metadata.jsonl"
 
     if args.dry_run:
-        if archive_exists and not args.force:
-            print(f"Dry run note: existing archive at {target_archive} would require --force to overwrite.")
+        scan_dirs, queue = _collect_rebuild_scan_dirs(args, state)
+        records, duplicates, skipped = _scan_media_files(scan_dirs, queue)
+        _print_rebuild_summary(scan_dirs, records, duplicates, skipped, len(loaded_captures))
+        if not records:
+            print("No Reddit Saved Media files matched in the scanned directories; aborting rebuild.", file=sys.stderr)
+            return 1
+        existing = [p for p in (target_archive, target_index) if _path_exists_strict(p)]
+        if existing and not args.force:
+            joined = ", ".join(str(p) for p in existing)
+            print(f"Dry run note: existing output file(s) would require --force to overwrite: {joined}")
         print("Dry run complete; no files or LaunchAgent state were modified.")
         return 0
 
-    if archive_exists and not args.force:
-        print(f"Refusing to overwrite existing archive without --force: {target_archive}", file=sys.stderr)
+    # Fail fast before stopping LaunchAgent if targets already exist without --force or config is invalid.
+    _collect_rebuild_scan_dirs(args, state)
+    pre_existing = [p for p in (target_archive, target_index) if _path_exists_strict(p)]
+    if pre_existing and not args.force:
+        joined = ", ".join(str(p) for p in pre_existing)
+        print(f"Refusing to overwrite existing file(s) without --force: {joined}", file=sys.stderr)
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="reddit-rebuild-stage-") as tmp:
-        staged_db = Path(tmp) / "archive.sqlite3"
-        seeded_count = _build_rebuilt_archive(staged_db, records, loaded_captures)
+    def _apply_rebuild():
+        # Run final directory scan, archive build, and overwrite check under both locks with LaunchAgent stopped.
+        scan_dirs, queue = _collect_rebuild_scan_dirs(args, state)
+        records, duplicates, skipped = _scan_media_files(scan_dirs, queue)
+        _print_rebuild_summary(scan_dirs, records, duplicates, skipped, len(loaded_captures))
+        if not records:
+            print("No Reddit Saved Media files matched in the scanned directories; aborting rebuild.", file=sys.stderr)
+            return 1
+        with tempfile.TemporaryDirectory(prefix="reddit-rebuild-stage-") as tmp:
+            staged_db, staged_index = _build_rebuilt_archive(Path(tmp), records, loaded_captures)
+            plan = [
+                ("archive.sqlite3", staged_db, target_archive, 0o600),
+                ("media-metadata.jsonl", staged_index, target_index, 0o600),
+            ]
+            _publish_staged_files(plan, force=args.force)
+        extra = f" and seeded from {len(loaded_captures)} capture(s)" if loaded_captures else ""
+        print(f"Rebuilt {target_archive} with {len(records)} media item(s){extra} and refreshed media-metadata.jsonl.")
+        return 0
 
-        def _apply_rebuild():
-            locks = _acquire_exclusive_locks(state)
-            if locks is None:
-                return PENDING
-            with locks:
-                _clear_sqlite_sidecars(target_archive)
-                _stage_and_replace_file(staged_db, target_archive, mode=0o600)
-                _clear_sqlite_sidecars(target_archive)
-                with closing(sqlite3.connect(target_archive)) as db:
-                    metadata.export_index(db, state)
-            extra = f" and seeded from {seeded_count} capture(s)" if seeded_count else ""
-            print(f"Rebuilt {target_archive} with {len(records)} media item(s){extra} and refreshed media-metadata.jsonl.")
-            return 0
-
-        return _run_with_launchagent_stopped(launchagents, not args.no_launchagent, _apply_rebuild)
+    return _run_under_locks_and_launchagent(state, launchagents, not args.no_launchagent, _apply_rebuild)
 
 
 def _build_parser():

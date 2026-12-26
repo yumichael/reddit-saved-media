@@ -3,10 +3,13 @@
 import fcntl
 import hashlib
 import json
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import zipfile
+
+import pytest
 
 import reddit_saved_backup as backup
 import reddit_saved_capture as capture_mod
@@ -292,11 +295,12 @@ def test_restore_backup_verifies_sha256_respects_force_locks_and_rejects_bad_zip
     assert "invalid TOML" in res_toml.stderr
 
 
-def test_restore_launchagent_lifecycle_restarts_even_on_callback_failure(tmp_path, monkeypatch):
+def test_restore_launchagent_lifecycle_locks_before_bootout_and_requires_plist(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
     launchagents = tmp_path / "LaunchAgents"
     launchagents.mkdir()
     plist = launchagents / f"{restore_mod.LABEL}.plist"
-    plist.write_text("<plist/>", encoding="utf-8")
 
     calls = []
 
@@ -307,10 +311,149 @@ def test_restore_launchagent_lifecycle_restarts_even_on_callback_failure(tmp_pat
     monkeypatch.setattr(restore_mod.sys, "platform", "darwin")
     monkeypatch.setattr(restore_mod.subprocess, "run", fake_run)
 
-    rc = restore_mod._run_with_launchagent_stopped(launchagents, True, lambda: 75)
-    assert rc == 75
-    verbs = [cmd[1] for cmd in calls]
-    assert verbs == ["print", "bootout", "bootstrap"]
+    # 1. Busy run.lock exits 75 immediately WITHOUT calling launchctl print/bootout.
+    with (state / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc_busy = restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
+    assert rc_busy == 75
+    assert calls == []
+
+    # 2. Loaded LaunchAgent whose plist is missing fails cleanly WITHOUT calling bootout.
+    with pytest.raises(OSError, match="plist is missing"):
+        restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 0)
+    assert [cmd[1] for cmd in calls] == ["print"]
+
+    # 3. With plist present, stops agent under locks, releases locks before bootstrap, and restarts even on error.
+    calls.clear()
+    plist.write_text("<plist/>", encoding="utf-8")
+    lock_released_before_bootstrap = []
+
+    def fake_run_check_lock(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1] == "bootstrap":
+            with (state / "run.lock").open("a") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_released_before_bootstrap.append(True)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(restore_mod.subprocess, "run", fake_run_check_lock)
+    rc_err = restore_mod._run_under_locks_and_launchagent(state, launchagents, True, lambda: 1)
+    assert rc_err == 1
+    assert [cmd[1] for cmd in calls] == ["print", "bootout", "bootstrap"]
+    assert lock_released_before_bootstrap == [True]
+
+
+def test_restore_preflight_schema_index_overwrite_rollback_and_path_rebasing(workspace, python_env, monkeypatch):
+    _seed_archive_for_backup(workspace["state"], workspace["mapping"])
+    config.save_configured_paths(workspace["state"], workspace["inbox"], workspace["queue"], workspace["mapping"])
+    assert backup.backup_state(workspace["state"], workspace["backup"], workspace["mapping"]) is True
+
+    # 1. Backup with incompatible media schema (missing filename column) fails in staging before touching targets.
+    bad_schema_db = workspace["tmp"] / "bad-schema.sqlite3"
+    with sqlite3.connect(bad_schema_db) as db:
+        db.execute("CREATE TABLE media (post_id TEXT, item INTEGER, pending INTEGER)")
+        db.execute("INSERT INTO media VALUES ('p1', 0, 0)")
+    bad_schema_zip = workspace["tmp"] / "bad-schema.zip"
+    db_bytes = bad_schema_db.read_bytes()
+    with zipfile.ZipFile(bad_schema_zip, "w") as zf:
+        zf.writestr("archive.sqlite3", db_bytes)
+        zf.writestr(backup.MANIFEST, json.dumps({
+            "created_at": "2026-12-25T00:00:00+00:00",
+            "files": {"archive.sqlite3": hashlib.sha256(db_bytes).hexdigest()},
+        }))
+    fresh_state = workspace["tmp"] / "fresh-schema-state"
+    res_bad_schema = subprocess.run(
+        [RESTORE_SCRIPT, "backup", "--no-launchagent", "--state", fresh_state, bad_schema_zip],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_bad_schema.returncode == 1
+    assert not fresh_state.exists()
+
+    # 2. Surviving media-metadata.jsonl alone blocks restore without --force.
+    index_only_state = workspace["tmp"] / "index-only-state"
+    index_only_state.mkdir()
+    (index_only_state / "media-metadata.jsonl").write_text('{"old": true}\n', encoding="utf-8")
+    target_mapping = workspace["tmp"] / "other-drive" / "organize.toml"
+    target_mapping.parent.mkdir()
+    res_index_guard = subprocess.run(
+        [
+            RESTORE_SCRIPT, "backup", "--no-launchagent",
+            "--state", index_only_state, "--inbox", workspace["inbox"], "--mapping", target_mapping,
+        ],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_index_guard.returncode == 1
+    assert "media-metadata.jsonl" in res_index_guard.stderr
+    assert not (index_only_state / "archive.sqlite3").exists()
+
+    # 3. Fresh restore from explicit ZIP in custom Backup/ uses sibling organize.toml and rebases paths.json.
+    custom_root = workspace["tmp"] / "custom-drive"
+    custom_backup = custom_root / "Backup"
+    custom_backup.mkdir(parents=True)
+    custom_zip = custom_backup / backup.LATEST
+    custom_zip.write_bytes((workspace["backup"] / backup.LATEST).read_bytes())
+    fresh_target_state = workspace["tmp"] / "zip-relative-state"
+    res_zip_rel = subprocess.run(
+        [RESTORE_SCRIPT, "backup", "--no-launchagent", "--state", fresh_target_state, custom_zip],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_zip_rel.returncode == 0, res_zip_rel.stdout + res_zip_rel.stderr
+    assert (custom_root / "organize.toml").is_file()
+    restored_paths = json.loads((fresh_target_state / "paths.json").read_text(encoding="utf-8"))
+    assert restored_paths["mapping"] == str((custom_root / "organize.toml").absolute())
+
+    # 4. Passing installed --inbox preserves custom configured mapping (and --skip-mapping keeps it in paths.json).
+    installed_state = workspace["tmp"] / "installed-state"
+    installed_state.mkdir()
+    custom_mapping = workspace["tmp"] / "custom-config" / "organize.toml"
+    custom_mapping.parent.mkdir()
+    custom_mapping.write_text('root = "~/Keep"\n\n[subreddits]\norigami = "Art"\n', encoding="utf-8")
+    config.save_configured_paths(installed_state, workspace["inbox"], workspace["queue"], custom_mapping)
+    res_keep = subprocess.run(
+        [
+            RESTORE_SCRIPT, "backup", "--force", "--skip-mapping", "--no-launchagent",
+            "--state", installed_state, "--inbox", workspace["inbox"],
+        ],
+        env=python_env, capture_output=True, text=True,
+    )
+    assert res_keep.returncode == 0, res_keep.stdout + res_keep.stderr
+    assert 'root = "~/Keep"' in custom_mapping.read_text(encoding="utf-8")
+    kept_paths = json.loads((installed_state / "paths.json").read_text(encoding="utf-8"))
+    assert kept_paths["mapping"] == str(custom_mapping.absolute())
+
+    # 5. Rollback restores original archive.sqlite3 AND its rollback journal if a later file replacement fails.
+    rb_dir = workspace["tmp"] / "rollback-test"
+    rb_dir.mkdir()
+    src_a = rb_dir / "src_a"
+    src_b = rb_dir / "src_b"
+    src_a.write_bytes(b"new-archive")
+    src_b.write_bytes(b"new-mapping")
+    dst_a = rb_dir / "archive.sqlite3"
+    dst_journal = rb_dir / "archive.sqlite3-journal"
+    dst_b = rb_dir / "organize.toml"
+    dst_a.write_bytes(b"old-archive")
+    dst_journal.write_bytes(b"old-journal")
+    dst_b.write_bytes(b"old-mapping")
+
+    real_replace = Path.replace
+
+    def fail_on_second_replace(self, target):
+        if Path(target) == dst_b and not self.name.startswith(".organize.toml.bak-"):
+            raise OSError("simulated mid-publish failure")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_on_second_replace)
+    with pytest.raises(OSError, match="simulated mid-publish failure"):
+        restore_mod._publish_staged_files(
+            [
+                ("archive.sqlite3", src_a, dst_a, 0o600),
+                ("organize.toml", src_b, dst_b, 0o600),
+            ],
+            force=True,
+        )
+    assert dst_a.read_bytes() == b"old-archive"
+    assert dst_journal.read_bytes() == b"old-journal"
+    assert dst_b.read_bytes() == b"old-mapping"
 
 
 def test_rebuild_archive_from_filenames_and_captures_deduplicates_future_downloads(workspace, stub_tools):
@@ -408,3 +551,39 @@ def test_rebuild_archive_from_filenames_and_captures_deduplicates_future_downloa
     )
     assert res_dl.returncode == 0, res_dl.stdout + res_dl.stderr
     assert "0 new item(s) to download, 4 already archived" in res_dl.stdout
+
+    # 5. Rebuild fails loud on corrupt paths.json, unavailable organized root, invalid organize.toml, and os.walk errors.
+    bad_state = workspace["tmp"] / "rebuild-fail-state"
+    bad_state.mkdir()
+    (bad_state / "paths.json").write_text("{corrupt", encoding="utf-8")
+    res_bad_paths = subprocess.run(
+        [RESTORE_SCRIPT, "rebuild", "--dry-run", "--no-launchagent", "--state", bad_state],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_bad_paths.returncode == 1
+    assert "Invalid installed path configuration" in res_bad_paths.stderr
+
+    unmounted_mapping = workspace["tmp"] / "unmounted-organize.toml"
+    unmounted_mapping.write_text(f'root = "{workspace["tmp"] / "missing-root"}"\n[subreddits]\n', encoding="utf-8")
+    res_unmounted = subprocess.run(
+        [
+            RESTORE_SCRIPT, "rebuild", "--dry-run", "--no-launchagent",
+            "--state", workspace["state"], "--queue", workspace["queue"], "--mapping", unmounted_mapping,
+        ],
+        env=stub_tools["env"](), capture_output=True, text=True,
+    )
+    assert res_unmounted.returncode == 1
+    assert "Configured organized media root is unavailable" in res_unmounted.stderr
+
+    unreadable_dir = art_dir / "locked-sub"
+    unreadable_dir.mkdir()
+    unreadable_dir.chmod(0o000)
+    try:
+        res_walk = subprocess.run(
+            [RESTORE_SCRIPT, "rebuild", "--dry-run", "--no-launchagent", "--state", workspace["state"], organized_root],
+            env=stub_tools["env"](), capture_output=True, text=True,
+        )
+        assert res_walk.returncode == 1
+        assert "Restore error:" in res_walk.stderr
+    finally:
+        unreadable_dir.chmod(0o700)
