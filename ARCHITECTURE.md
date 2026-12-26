@@ -6,15 +6,25 @@ This document explains what Reddit Saved Media must accomplish, how its componen
 
 ## 1. Purpose & Desired Outcome
 
-### Problem & Motivation
+### The Problem
 
-The user saves Reddit posts containing images, GIFs, multi-item galleries, videos, and crossposts over time and wants a permanent, original-quality, personally organized local media collection independent of Reddit's continued availability.
+The user saves Reddit posts containing images, GIFs, multi-item galleries, videos, and crossposts over time and wants a lasting, original-quality, personally organized local media collection independent of Reddit's continued availability—protecting against posts later being deleted, removed, or buried in Reddit's Saved list.
 
-Doing this manually breaks down quickly: Reddit provides no native media archive or sync, galleries and crossposts require traversing multiple targets, and Reddit videos separate video and audio streams. Dynamic browser feeds also make it easy to stop scrolling too early and silently miss saved posts, while moving, sorting, or deleting downloaded files breaks naive deduplication. Without deliberate tracking and recovery, rate limits, host errors, disconnected storage, and machine migrations easily cause silent omissions, duplicate downloads, or lost history.
+### Why an Application Is Needed
+
+- **Manual saving breaks down on real posts:** Saving media post-by-post is tedious and error-prone across multi-item galleries, crossposts, and videos whose video and audio streams are delivered separately.
+- **Inconsistent naming and lost provenance:** Saving files by hand leads to inconsistent organization and cryptic filenames, stripping away the origin of each media piece—its subreddit, author, post title, source post, gallery position, and dates.
+- **Easy to lose track of saved history:** Dynamic feeds interleave non-post items, making it easy to stop scrolling too early and leave unnoticed gaps, or lose track of which saved posts have already been archived.
+- **Personal sorting conflicts with deduplication:** Once downloaded files are sorted into topic folders, renamed, or deleted locally, a naive workflow forgets what was already archived and downloads duplicates.
+- **Real-world interruptions derail ad-hoc workflows:** Rate limits, temporary host failures, unavailable storage, and machine migrations easily cause missed items, broken state, or stalled progress without dedicated tracking and recovery.
 
 ### Desired Outcome
 
-The user wants a lasting, personally organized collection of media from saved Reddit posts, independent of Reddit's continued availability. Maintaining the collection should require minimal recurring effort, preserve media fidelity and save order wherever possible, make omissions and failures immediately apparent, respect the user's subsequent organization and deletion decisions, protect account and personal privacy, and remain recoverable across interruptions and machine migrations.
+- **Minimal effort with confidence in completeness:** Archiving newly saved posts requires minimal recurring effort, makes it clear whether everything since the last archive was covered, and surfaces omissions or failures loudly rather than silently dropping items.
+- **Consistent naming, preserved provenance, and faithful media:** Every archived item retains original quality (with video audio preserved when available and per-post silent overrides supported), uses a uniform naming scheme that preserves its Reddit origin and metadata, and reflects save order wherever possible.
+- **Freedom to organize or delete:** The user can freely sort files into personal folders, move them back for re-sorting, or delete unwanted items without ever causing duplicate downloads or losing their personal organization preferences.
+- **Quiet, inspectable operation:** Background work stays unobtrusive when idle or waiting, alerts the user concisely when work finishes or needs attention, and allows inspecting health or retrying failures at any time.
+- **Recoverable, private, and single-user simple:** Both the media collection and its tracking history remain recoverable across interruptions and machine migrations, account credentials and personal data stay private, and the tool remains simple and focused on one user.
 
 ## 2. Behavioral Requirements & Project Constraints
 
