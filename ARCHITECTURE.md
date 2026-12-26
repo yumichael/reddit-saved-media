@@ -51,8 +51,12 @@ flowchart TD
     I <--> J
     K["Status & maintenance (reddit-saved-status)"] <--> J
     J --> L["Backup ZIP (Backup/)"]
-    L --> M["Restore & rebuild (reddit-saved-restore)"]
+    L --> M["Backup restore (reddit-saved-restore backup)"]
     M --> J
+    G --> N["Archive rebuild (reddit-saved-restore rebuild)"]
+    H --> N
+    C -. "optional" .-> N
+    N --> J
 ```
 
 ### Execution Boundaries
@@ -71,6 +75,8 @@ flowchart TD
 | Local staging | `state/staging/` | Transient holding area for completed downloads awaiting exclusive publication into `Media Queue`. |
 | Media Queue | `Media Queue/` | Published media files awaiting manual sorting or `reddit-saved-organize`. |
 | `organize.toml` | Media home | User-owned root directory and subreddit-to-folder mapping preferences. |
+| `paths.json` | `state/` | Installed inbox, queue, and mapping locations shared across commands. |
+| `backoff-until` | `state/` | Persistent download cooldown timestamp shared across invocations after rate limiting. |
 | `picture-only-posts.txt` | `state/` | User-owned per-post list forcing video-only downloads even when audio exists. |
 | `media-metadata.jsonl` | `state/` | Regenerable JSONL export derived from `archive.sqlite3`. |
 | Backup ZIPs | `Backup/` | SHA-256-verified snapshots (`latest` and validated `previous`) of restorable local state plus `organize.toml`. |
@@ -145,12 +151,20 @@ Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes 
 - **DASH vs. HLS video streams & audio preservation:** Recovered HLS manifests can advertise SD-only streams, so `yt-dlp` prefers DASH (`.mpd`) while still probing HLS when DASH lacks audio (unless picture-only or a Reddit GIF). Default video selection preserves audio whenever available and falls back to video-only when no audio track exists; effective post kind checks `resolved_kind` before `kind` so crossposted videos preserve audio, Reddit GIFs prefer video-only streams (with a fallback if no video-only stream exists), `picture-only-posts.txt` overrides enforce strict video-only selection, and complete `resolved_sources` cache entries take precedence over incomplete capture cards for crosspost resolution.
 - **Imgur tombstones & media inspection fallbacks:** Deleted Imgur images return a 503-byte `removed.png` placeholder rejected by filename or exact SHA-256 digest before archiving. Video inspection prefers `ffprobe` JSON (accounting for rotation matrices and ignoring `attached_pic` streams) with `ffmpeg` fallback; image inspection prefers `/usr/bin/sips` with `ffprobe` fallback.
 
-### macOS LaunchAgent Lifecycle, Backups, & Consolidated Notifications
+### macOS LaunchAgent Lifecycle and Log Rotation
 
 - **Isolated installed runtime:** `launchd` starts agents with a minimal `PATH`, so `./install` copies `SCRIPTS` to `state/bin/`, snapshots the shell `PATH` order (preferring a stable `python3` directory outside virtualenvs and appending `/usr/bin:/bin:/usr/sbin:/sbin` for `osascript` and `sips`), and sets `umask 0o077` (plist `Umask` `63`). `launchctl bootstrap` retries with backoff after `bootout` to handle macOS teardown races.
 - **In-place log rotation:** Because `launchd` keeps `StandardOutPath`/`StandardErrorPath` open, `run.log` rotates to `run.log.1` above 5 MB by copying and truncating in place (`os.truncate`) rather than unlinking or renaming.
-- **Validated backups & rollback-safe restore:** Backups defer while any `media.pending != 0` row exists, refuse to drop an unavailable `organize.toml` if the previous backup included it, snapshot SQLite online into a verified `DELETE`-mode copy, and stage and validate `latest` locally before rotating it to `previous`. `reddit-saved-restore` stops and restarts the LaunchAgent only when its plist targets the restored `--state` (leaving an agent targeting a different state directory untouched while proceeding with the restore), refuses to overwrite existing targets without `--force`, stages all replacements beside their destinations with rollback on mid-publish failure, and intentionally leaves the LaunchAgent stopped if rollback fails so scheduled runs cannot touch half-restored state.
-- **Safe, consolidated notifications:** `reddit-saved-schedule` sends at most one Notification Center alert per notable run *after* releasing `schedule.lock` (opt-out via `--no-notify` in `reddit-saved-schedule` and `./install`), passing title, subtitle, and message to `osascript -` via `on run argv` (never interpolating text into AppleScript) with a timeout and non-fatal error logging. Consolidating alerts and staying silent on idle runs, no-progress lock deferrals, and repeated cooldown ticks keeps hourly scheduling unobtrusive.
+
+### Validated Backups and Rollback-Safe Restore
+
+Backups defer while any `media.pending != 0` row exists, refuse to drop an unavailable `organize.toml` if the previous backup included it, snapshot SQLite online into a verified `DELETE`-mode copy, and stage and validate `latest` locally before rotating it to `previous`.
+
+`reddit-saved-restore` verifies SHA-256 digests, config syntax, SQLite `quick_check`, and staged `media-metadata.jsonl` generation before touching live files, refuses to overwrite existing targets without `--force`, stops and restarts the LaunchAgent only when its plist targets the restored `--state` (leaving an agent targeting a different state directory untouched while proceeding with the restore), stages all replacements beside their destinations with rollback on mid-publish failure, and intentionally leaves the LaunchAgent stopped if rollback fails so scheduled runs cannot touch half-restored state.
+
+### Safe, Consolidated macOS Notifications
+
+`reddit-saved-schedule` sends at most one Notification Center alert per notable run *after* releasing `schedule.lock` (opt-out via `--no-notify` in `reddit-saved-schedule` and `./install`), passing title, subtitle, and message to `osascript -` via `on run argv` (never interpolating text into AppleScript) with a timeout and non-fatal error logging. Consolidating alerts and staying silent on idle runs, no-progress lock deferrals, and repeated cooldown ticks keeps hourly scheduling unobtrusive.
 
 ### Exit Code Semantics Between Downloader, Scheduler, and `launchd`
 
