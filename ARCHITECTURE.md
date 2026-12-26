@@ -79,7 +79,7 @@ flowchart TD
 | `backoff-until` | `state/` | Persistent download cooldown timestamp shared across invocations after rate limiting. |
 | `picture-only-posts.txt` | `state/` | User-owned per-post list forcing video-only downloads even when audio exists. |
 | `media-metadata.jsonl` | `state/` | Regenerable JSONL export derived from `archive.sqlite3`. |
-| Backup ZIPs | `Backup/` | ZIP- and SHA-256-verified snapshots (`latest` and previous copy) of local state plus `organize.toml`; restore performs additional config-syntax and export validation before applying. |
+| Backup ZIPs | `Backup/` | ZIP- and SHA-256-verified snapshots (`latest` and previous copy) of local state, including `organize.toml` when present; restore performs additional config-syntax and export validation before applying. |
 
 These ownership boundaries explain several key behaviors directly:
 
@@ -174,7 +174,7 @@ Backup integrity verification does not validate configuration file syntax; `redd
 
 | Code | Constant | Semantics |
 | --- | --- | --- |
-| `0` | — | Completed cleanly. When a capture's downloader returns `NEEDS_REVIEW` (`3`), `reddit-saved-schedule` still moves the capture to `Processed/` and keeps exit status `0` so `launchd` does not treat completed captures with exhausted or unresolved items as a job failure (while still surfacing the review status in the consolidated notification). |
+| `0` | — | Completed cleanly. When a capture's downloader returns `NEEDS_REVIEW` (`3`), `reddit-saved-schedule` still moves the capture to `Processed/` and keeps exit status `0` so `launchd` does not treat completed captures with exhausted or unresolved items as a job failure (while still flagging the run for review). |
 | `3` | `NEEDS_REVIEW` | Retryable work finished, but unresolved posts, exhausted failures (`attempts >= 3`), invalid `organize.toml`, or invalid/duplicate captures need attention. Propagated by `reddit-saved-download`, skipped invalid/duplicate captures in `reddit-saved-schedule`, and `--retry-failures` runs. |
 | `75` | `PENDING` | Retryable deferral (`run.lock` busy, active `backoff-until`, `--batch-size` reached, newly triggered 429, or retryable failure) leaving captures in `Captures/` while still allowing post-run publishing and backup. |
 | `1` | — | Fatal operational error (invalid capture in standalone `reddit-saved-download`, invalid `paths.json`, unmounted `queue.parent`, queue publish failure, coverage/rename failure, unexpected `OSError`, or a backup failure when no nonzero status was already set). |
