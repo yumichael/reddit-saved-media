@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.9
+// @version      1.1.10
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -701,8 +701,19 @@
       return row;
     }
 
+    function rowCard(row) {
+      if (row.matches(CARD_SELECTOR)) return row;
+      if (!row.matches("article")) return null;
+      // Replies belong to their enclosing card or nested article. Plain
+      // layout elements can separate independent cards in the same row.
+      const cards = [...row.querySelectorAll(CARD_SELECTOR)]
+        .filter(card => card.parentElement.closest(`article, ${CARD_SELECTOR}`) === row);
+      if (cards.length > 1) unexpectedLayout = true;
+      return cards.length === 1 ? cards[0] : null;
+    }
+
     function feedRow(root, row) {
-      const card = row.matches(CARD_SELECTOR) ? row : row.querySelector(CARD_SELECTOR);
+      const card = rowCard(row);
       const index = cardIndex(card || row);
       function unfinished() {
         // Preserve the original clues across unloading and in-place reuse.
@@ -716,7 +727,7 @@
         waitingForRows = true;
         return {index, id: null};
       }
-      if (!card || (row.matches("article") && card.closest("article") !== row)) return unfinished();
+      if (!card) return unfinished();
       if (card.matches("shreddit-post")) {
         const id = postIdentity(card);
         if (id === null) return unfinished();

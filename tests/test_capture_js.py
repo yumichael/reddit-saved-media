@@ -742,6 +742,9 @@ first.setAttribute("content-href", "/r/art/comments/orig2/example/");
     'const p = post(9); p.attrs.delete("feedindex"); const w = new FakeElement("article", {feedindex: "1"}); w.append(p); replaceRows(1, 1, w);',
     'const p = post(9); p.setAttribute("feedindex", "2"); replaceRows(2, 1, p);',
     'replaceRows(3, 0, comment("extra"));',
+    '''const row = feed.children[1], sibling = post(1);
+    row.append(sibling);
+    activeObserverCb([{type:"childList", target:row, addedNodes:[sibling], removedNodes:[]}]);''',
 ])
 def test_contradiction_during_recovery_stops_export(tmp_path, finish, change):
     run_capture(tmp_path, COMMENT_FEED_JS + RECOVERY_START_JS + """
@@ -1748,3 +1751,41 @@ async function runAsyncChecks() {
     assert not loaded.starts_at_top
     assert loaded.skipped_indices == (0, 4, 7, 1000001)
     assert loaded.internal_gaps == (("post2", "post6"), ("post8", "post1000000"))
+
+
+@pytest.mark.parametrize("sibling", ['post(1)', 'comment("b").children[0]'])
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_independent_article_cards_block_export(tmp_path, sibling, first, wrapped):
+    setup = f"""
+const row = comment("a"), original = row.children.pop();
+const sibling = {sibling}, branch = new FakeElement("div");
+branch.append(sibling);
+const other = {json.dumps(wrapped)} ? branch : sibling;
+row.append(...({json.dumps(first)} ? [other, original] : [original, other]));
+feed.append(post(0), row, post(2));
+"""
+    run_capture(tmp_path, COMMENT_FEED_JS + setup, """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Unexpected Saved layout"), statusEl.textContent);
+  replaceRows(1, 1, comment("a"));
+  saveBtn.click();
+  assert(alerts[0]?.includes("Unexpected Saved layout"), "unloading hid an ambiguous row");
+}
+""", blocked=True)
+
+
+def test_nested_replies_are_not_independent_article_cards(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const row = comment("saved"), card = row.children.pop();
+card.append(new FakeElement("shreddit-comment", {"comment-id":"t1_nested"}));
+row.append(comment("reply"), card);
+feed.append(post(0), row, post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(!confirms.length && !alerts.length, statusEl.textContent);
+}
+""")
+    assert loaded.skipped_indices == (1,)
+    assert loaded.contiguous_runs == (("post0", "post2"),)
