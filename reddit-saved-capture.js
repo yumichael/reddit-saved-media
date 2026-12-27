@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.7
+// @version      1.1.8
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -688,17 +688,15 @@
       return root.getAttribute("data-feed-element-id") || root.getAttribute("data-post-id");
     }
 
-    function feedRow(root) {
-      const card = root.matches(CARD_SELECTOR) ? root : root.querySelector(CARD_SELECTOR);
+    function feedRow(root, card) {
       function unfinished(index) {
-        // A spacer replacing this row is not evidence that it finished loading.
-        // Prefer the slot when the card and its wrapper disagree on identity.
-        if (index !== null) {
-          unfinishedSlots.add(index);
-          unfinishedRows.delete(root);
-        } else {
-          unfinishedRows.set(root, rowIdentity(root) || unfinishedRows.get(root));
-        }
+        // A slot alone cannot verify an identified row after it unloads.
+        // Keep both clues when a partially loaded card disagrees with its wrapper.
+        const prior = unfinishedRows.get(root);
+        const identity = rowIdentity(root) || prior?.identity;
+        const cardId = card && (rowIdentity(card) || card.getAttribute("post-id") || card.getAttribute("comment-id"));
+        if (index !== null) unfinishedSlots.add(index);
+        unfinishedRows.set(root, {index: index ?? prior?.index ?? null, identity, cardId: cardId || prior?.cardId});
         waitingForRows = true;
         return {index, id: null};
       }
@@ -716,8 +714,19 @@
         if (!id) return unfinished(index);
         return {index, id};
       }
-      // Other non-post rows only establish a skip when explicitly indexed.
-      return index === null ? unfinished(index) : {index, id: `nonpost:${index}`};
+      // An ad may carry its ID on an intermediate wrapper. All available
+      // identities must agree before this position can count as a skip.
+      if (index === null) return unfinished(index);
+      let identity;
+      for (let node = card; node && node !== feed; node = node.parentElement) {
+        for (const name of ["data-feed-element-id", "data-post-id", "post-id"]) {
+          const value = node.getAttribute(name);
+          if (!value) continue;
+          if (identity && identity !== value) return unfinished(index);
+          identity = value;
+        }
+      }
+      return {index, id: `nonpost:${index}`, identity};
     }
 
     // A partially visible interval must still fit the known feed in order.
@@ -743,12 +752,20 @@
     function commentsFit() {
       const ranges = [...unplacedComments.values()].filter(range => Number.isFinite(range.end));
       ranges.sort((a, b) => a.end - b.end);
-      const used = new Set();
+      // Compress each search path so overlapping ranges jump past occupied slots.
+      const next = new Map();
       for (const {start, end} of ranges) {
         let slot = start;
-        while (slot < end && (owners.has(slot) || used.has(slot))) slot++;
+        while (slot < end && (next.has(slot) || owners.has(slot))) {
+          slot = next.get(slot) ?? slot + 1;
+        }
         if (slot >= end) return false;
-        used.add(slot);
+        let cursor = start;
+        while (cursor <= slot) {
+          const following = next.get(cursor) ?? cursor + 1;
+          next.set(cursor, slot + 1);
+          cursor = following;
+        }
       }
       return true;
     }
@@ -758,7 +775,7 @@
       let start = 0;
       let ids = [];
       const visible = new Set();
-      const verifiedRows = new Set();
+      const verifiedRows = new Map();
       function finish(end) {
         // Intersect observed bounds even when the right boundary has not
         // loaded. A later claim must respect the last known left boundary.
@@ -782,12 +799,18 @@
       }
       for (const root of feed.querySelectorAll(FEED_ROW_SELECTOR)) {
         if (root.parentElement?.closest(FEED_ROW_SELECTOR)) continue;
-        const {index, id} = feedRow(root);
+        const card = root.matches(CARD_SELECTOR) ? root : root.querySelector(CARD_SELECTOR);
+        const {index, id, identity} = feedRow(root, card);
         if (id) {
-          unfinishedRows.delete(root);
+          // The selected root can move up when an enclosing wrapper loads.
+          // Resolve only the chain containing this card, never its siblings.
+          for (let node = card; node; node = node.parentElement) {
+            unfinishedRows.delete(node);
+            if (node === root) break;
+          }
           if (visible.has(id)) orderChanged = true;
           visible.add(id);
-          verifiedRows.add(rowIdentity(root) || id);
+          verifiedRows.set(identity || id, id);
         }
         if (index === null) {
           ids.push(id);
@@ -800,8 +823,15 @@
       }
       finish(Infinity);
       // A remounted row may be a new element with the same verified ID.
-      for (const [root, identity] of unfinishedRows) {
-        if (identity && !feed.contains(root) && verifiedRows.has(identity)) unfinishedRows.delete(root);
+      for (const [root, {index, identity, cardId}] of unfinishedRows) {
+        if (feed.contains(root)) continue;
+        if (!identity && !cardId) {
+          if (index !== null && !unfinishedSlots.has(index)) unfinishedRows.delete(root);
+          continue;
+        }
+        const matches = key => verifiedRows.has(key) &&
+          (index === null || positions.get(verifiedRows.get(key)) === index);
+        if (matches(identity) || matches(cardId)) unfinishedRows.delete(root);
       }
       if (!commentsFit()) orderChanged = true;
     }

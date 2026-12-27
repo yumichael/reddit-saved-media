@@ -1524,3 +1524,127 @@ async function runAsyncChecks() {
   saveBtn.click();
 }
 """, blocked=True)
+
+
+@pytest.mark.parametrize("replacement", [
+    'post(1)',
+    'new FakeElement("shreddit-feed-ad", {feedindex:"1"})',
+    'new FakeElement("shreddit-ad-post", {feedindex:"1", "data-feed-element-id":"ad_other"})',
+    'indexedComment("other", 1)',
+])
+def test_indexed_unfinished_identity_rejects_unrelated_replacement(tmp_path, replacement):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), new FakeElement("article", {feedindex:"1", "data-post-id":"t3_missing"}), post(2));
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 1, new FakeElement("div"));
+""" + f"  replaceRows(1, 1, {replacement});" + """
+  saveBtn.click();
+  assert(!confirms.length, "an unrelated replacement cannot verify a pending post");
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("slot", [1, 3])
+def test_replacement_must_match_both_slot_and_identity(tmp_path, slot):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const slot = {slot};" + """
+feed.append(post(0), new FakeElement("article", {feedindex:"1", "data-feed-element-id":"t3_post1"}), post(2));
+""", """
+async function runAsyncChecks() {
+  if (slot === 1) replaceRows(1, 1, post(1));
+  else {
+    const other = post(9); other.setAttribute("feedindex", "1"); replaceRows(1, 1, other);
+    const moved = post(1);
+    moved.setAttribute("feedindex", "3");
+    appendRows(moved);
+  }
+  saveBtn.click();
+}
+""", blocked=slot != 1)
+    if slot == 1:
+        assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
+
+
+@pytest.mark.parametrize("tag", ["shreddit-feed-ad", "shreddit-ad-post", "shreddit-dynamic-ad-link"])
+def test_ad_must_agree_with_enclosing_identities(tmp_path, tag):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f'const tag = "{tag}";' + """
+const outer = new FakeElement("shreddit-feed-load-more-observer", {"data-feed-element-id":"ad_a"});
+const article = new FakeElement("article", {"data-feed-element-id":"ad_b"});
+const ad = new FakeElement(tag, {feedindex:"1", "data-feed-element-id":"ad_a"});
+article.append(ad);
+outer.append(article);
+feed.append(post(0), outer, post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(alerts[0]?.includes("Waiting") && !exportedBlobs.length && !storageMap.has(targetKey), "unsafe ad skip");
+  article.setAttribute("data-feed-element-id", "ad_a");
+  activeObserverCb([{type:"attributes", target:article, attributeName:"data-feed-element-id"}]);
+  saveBtn.click();
+  assert(!confirms.length, "matching ad should verify");
+}
+""")
+    assert loaded.skipped_indices == (1,)
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_new_wrapper_resolves_only_the_verified_card_path(tmp_path, sibling):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const sibling = {json.dumps(sibling)};" + """
+const wrapper = new FakeElement("shreddit-feed-load-more-observer");
+const article = new FakeElement("article");
+wrapper.append(article);
+if (sibling) wrapper.append(new FakeElement("article", {"data-post-id":"t3_missing"}));
+feed.append(post(0), wrapper, post(2));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), "article initially unfinished");
+  wrapper.setAttribute("data-feed-element-id", "t1_a");
+  activeObserverCb([{type:"attributes", target:wrapper, attributeName:"data-feed-element-id"}]);
+  article.setAttribute("data-feed-element-id", "t1_a");
+  article.append(comment("a").children[0]);
+  activeObserverCb([{type:"childList", target:article, addedNodes:article.children, removedNodes:[]}]);
+  saveBtn.click();
+}
+""", blocked=sibling)
+    if not sibling:
+        assert loaded.skipped_indices == (1,)
+
+
+def test_bounded_comment_allocator_avoids_repeated_slot_scans(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const n = 500;
+feed.append(post(0), ...Array.from({length:n}, (_, i)=>comment("c"+i)), post(n+2));
+""", """
+async function runAsyncChecks() {
+  // Count numeric membership checks during a rescan instead of timing the machine.
+  let probes = 0;
+  const original = Map.prototype.has;
+  Map.prototype.has = function(key) {
+    if (typeof key === "number") probes++;
+    return original.call(this, key);
+  };
+  try { appendRows(new FakeElement("div")); }
+  finally { Map.prototype.has = original; }
+  assert(probes < 12*n, "excessive slot checks: " + probes);
+  assert(statusEl.textContent.includes("internal feed gap"), "provisional positions leaked");
+  replaceRows(n+1, 0, post(n+1));
+  saveBtn.click();
+  assert(!confirms.length, "verified run should save");
+}
+""")
+    assert loaded.skipped_indices == tuple(range(1, 501))
+
+
+@pytest.mark.parametrize("identity", ["a", "other"])
+def test_inferred_comment_must_resolve_pending_identity_at_its_slot(tmp_path, identity):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f'const identity = "{identity}";' + """
+const pending = new FakeElement("article", {"data-feed-element-id":"t1_a", feedindex:"1"});
+feed.append(post(0), pending, post(2));
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 1, comment(identity));
+  saveBtn.click();
+}
+""", blocked=identity != "a")
+    if identity == "a":
+        assert loaded.skipped_indices == (1,)
