@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.10
+// @version      1.1.11
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -29,6 +29,7 @@
   const controlId = "local-saved-post-capture";
   if (document.getElementById(controlId)) return;
 
+  const COMMENT_ID = /^t1_[a-z0-9]+$/;
   const NON_POST_SELECTOR = [
     "shreddit-ad-post",
     "shreddit-dynamic-ad-link",
@@ -669,7 +670,7 @@
       const outer = article?.getAttribute("data-feed-element-id");
       if (id && !matchesRow(card, id)) return null;
       if (!article?.matches("article") || article.parentElement?.closest("article")) return null;
-      if (id && id === outer && /^t1_[a-z0-9]+$/.test(id)) {
+      if (id && id === outer && COMMENT_ID.test(id)) {
         knownComments.set(card, {article, id});
         return id;
       }
@@ -718,7 +719,12 @@
       function unfinished() {
         // Preserve the original clues across unloading and in-place reuse.
         const prior = unfinishedRows.get(root);
-        const identity = rowIdentity(row) || rowIdentity(root);
+        // The slot and its identity can live on different wrappers.
+        let identity;
+        for (let node = card?.parentElement ?? row; node && node !== feed; node = node.parentElement) {
+          identity = rowIdentity(node);
+          if (identity) break;
+        }
         const cardId = card && (rowIdentity(card) || card.getAttribute("post-id") || card.getAttribute("comment-id"));
         unfinishedRows.set(root, {
           index: prior?.index ?? index,
@@ -752,6 +758,7 @@
           identity = value;
         }
       }
+      if (card.matches("shreddit-comment") && COMMENT_ID.test(identity)) return {index, id: identity};
       return {index, id: `nonpost:${index}`, identity};
     }
 

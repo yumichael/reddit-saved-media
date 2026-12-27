@@ -1789,3 +1789,67 @@ async function runAsyncChecks() {
 """)
     assert loaded.skipped_indices == (1,)
     assert loaded.contiguous_runs == (("post0", "post2"),)
+
+
+@pytest.mark.parametrize("attribute", ["data-feed-element-id", "data-post-id"])
+@pytest.mark.parametrize("matching", [False, True])
+def test_unfinished_row_preserves_intermediate_wrapper_identity(tmp_path, attribute, matching):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+const wrapper = new FakeElement("shreddit-feed-load-more-observer", {{"{attribute}":"t3_post1"}});
+const matching = {json.dumps(matching)};
+""" + """
+const root = new FakeElement("div", {feedindex:"1"});
+wrapper.append(new FakeElement("article"));
+root.append(wrapper);
+feed.append(post(0), root, post(2));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  replaceRows(1, 1, new FakeElement("div"));
+  replaceRows(1, 1, matching ? post(1) : comment("other"));
+  saveBtn.click();
+  assert(!confirms.length, "unresolved identity must block even a partial save");
+}
+""", blocked=not matching)
+    if matching:
+        assert loaded.skipped_indices == ()
+        assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
+
+
+@pytest.mark.parametrize("identity_on_wrapper", [False, True])
+def test_only_distinct_indexed_comments_can_close_archive_gap(tmp_path, identity_on_wrapper):
+    setup = COMMENT_FEED_JS + f"const onWrapper = {json.dumps(identity_on_wrapper)};" + """
+function item(id, index) {
+  const card = new FakeElement("shreddit-comment", {feedindex:String(index)});
+  if (!onWrapper) {
+    card.setAttribute("comment-id", "t1_" + id);
+    return card;
+  }
+  const article = new FakeElement("article", {"data-feed-element-id":"t1_" + id});
+  article.append(card);
+  return article;
+}
+feed.append(post(0), item("a", 1), post(3));
+"""
+    with closing(sqlite3.connect(":memory:")) as db:
+        initial = run_capture(tmp_path, setup, "async function runAsyncChecks() { saveBtn.click(); }")
+        update = capture_mod.record_capture_coverage(db, initial)
+        assert [gap[:2] for gap in update.open_gaps] == [("post0", "post3")]
+
+        run_capture(tmp_path, setup, """
+async function runAsyncChecks() {
+  replaceRows(1, 1, item("a", 2));
+  saveBtn.click();
+  assert(alerts[0]?.includes("Saved order changed"), statusEl.textContent);
+}
+""", blocked=True)
+
+        verified = run_capture(tmp_path, setup, """
+async function runAsyncChecks() {
+  replaceRows(1, 1, item("b", 2));
+  saveBtn.click();
+  assert(!confirms.length, "two distinct comments should cover both slots");
+}
+""")
+        assert verified.skipped_indices == (1, 2)
+        assert capture_mod.record_capture_coverage(db, verified).closed_gaps == (("post0", "post3"),)
