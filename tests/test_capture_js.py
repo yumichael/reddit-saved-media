@@ -642,3 +642,132 @@ async function runAsyncChecks() {
 """)
     assert loaded.skipped_indices == (3,)
     assert loaded.internal_gaps == (("post0", "post2"),)
+
+
+@pytest.mark.parametrize("index_on_article", [True, False])
+def test_indexed_comment_waits_for_matching_identity(tmp_path, index_on_article):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+const indexOnArticle = {json.dumps(index_on_article)};
+feed.append(post(0), comment("a"), post(2), comment("b"), post(4));
+""", """
+async function runAsyncChecks() {
+  const indexed = comment("b");
+  const row = indexed.children[0];
+  (indexOnArticle ? indexed : row).setAttribute("feedindex", "5");
+  const target = indexOnArticle ? row : indexed;
+  const attributeName = indexOnArticle ? "comment-id" : "data-feed-element-id";
+  target.setAttribute(attributeName, "t1_a");
+  appendRows(indexed, post(6));
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  target.setAttribute(attributeName, "t1_b");
+  activeObserverCb([{type: "attributes", target, attributeName}]);
+  assert(statusEl.textContent.includes("1 missing slot"), statusEl.textContent);
+  saveBtn.click();
+}
+""")
+    assert loaded.skipped_indices == (1, 5)
+    assert loaded.internal_gaps == (("post2", "post4"),)
+
+
+@pytest.mark.parametrize("setup", [
+    'feed.append(post(0), new FakeElement("shreddit-comment"), comment("a"), post(2));',
+    'feed.append(post(0), comment("a"), new FakeElement("shreddit-feed-ad"), post(2));',
+    'const a = comment("a"); a.append(comment("reply")); feed.append(post(0), a, post(3));',
+    'feed.append(post(0), comment("a"), post(3), comment("a"), comment("b"), post(6));',
+    'feed.append(post(0), comment("a"), comment("b"), post(3), comment("a"), post(6));',
+])
+def test_ambiguous_rows_do_not_establish_continuity(tmp_path, setup):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + setup, """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
+  saveBtn.click();
+  assert(confirms.length === 1, "expected gap warning");
+}
+""")
+    assert loaded.skipped_indices == ()
+    assert len(loaded.internal_gaps) == len(loaded.posts) - 1
+
+
+@pytest.mark.parametrize("extra", ["a", "extra"])
+def test_later_duplicate_or_overfull_interval_revokes_prior_evidence(tmp_path, extra):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+const extra = comment("{extra}");
+feed.append(post(0), comment("a"), comment("b"), post(3));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  const [b] = feed.children.splice(2, 1);
+  b.parentElement = null;
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: [b]}]);
+  assert(statusEl.textContent.includes("contiguous from top"), "removal alone preserves evidence");
+  const added = extra.getAttribute("data-feed-element-id") === "t1_a" ? [extra] : [b, extra];
+  for (const node of added) node.parentElement = feed;
+  feed.children.splice(2, 0, ...added);
+  activeObserverCb([{type: "childList", target: feed, addedNodes: added, removedNodes: []}]);
+  assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
+  saveBtn.click();
+}
+""")
+    assert loaded.skipped_indices == ()
+    assert loaded.internal_gaps == (("post0", "post3"),)
+
+
+@pytest.mark.parametrize("finish", ["recover", "save-now", "decline"])
+def test_recheck_comment_coverage_after_recovery(tmp_path, finish):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+const finish = "{finish}";
+const first = post(0);
+first.setAttribute("post-type", "crosspost");
+first.setAttribute("content-href", "/r/art/comments/orig2/example/");
+feed.append(first, comment("a"), post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(pendingFetchResolvers.length === 1 && !confirms.length, "clean snapshot started recovery");
+  const indexed = comment("a");
+  indexed.setAttribute("feedindex", "3");
+  appendRows(indexed, post(4));
+  confirmResult = finish !== "decline";
+  if (finish === "save-now") saveNowBtn.click();
+  else pendingFetchResolvers[0].resolve({
+    ok: true, status: 200,
+    text: () => Promise.resolve('<shreddit-post data-test-post="orig2" data-href="https://i.redd.it/example.png"></shreddit-post>'),
+  });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert(confirms.length === 1 && confirms[0].includes("internal feed gap"), "expected new warning");
+  assert(!storageMap.has(targetKey), "stale coverage advanced target");
+  if (finish === "decline") {
+    assert(!exportedBlobs.length && !saveBtn.disabled, "declining leaves capture available");
+    assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
+    confirmResult = true;
+    saveBtn.click();
+    await Promise.resolve();
+    assert(fetchLog.length === 1, "recovered media kept on retry");
+  }
+}
+""")
+    assert loaded.internal_gaps == (("post0", "post2"),)
+    assert [p["post_id"] for p in loaded.posts] == (["post0", "post2", "post4"] if finish == "decline" else ["post0", "post2"])
+    assert loaded.skipped_indices == ((3,) if finish == "decline" else ())
+
+
+def test_matching_explicit_index_preserves_virtualized_neighbors(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const first = comment("first");
+feed.append(post(0), first, comment("second"), post(3));
+""", """
+async function runAsyncChecks() {
+  const [second] = feed.children.splice(2, 1);
+  second.parentElement = null;
+  first.setAttribute("feedindex", "1");
+  activeObserverCb([
+    {type: "childList", target: feed, addedNodes: [], removedNodes: [second]},
+    {type: "attributes", target: first, attributeName: "feedindex"},
+  ]);
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  assert(!confirms.length, "matching index should preserve continuity");
+}
+""")
+    assert loaded.skipped_indices == (1, 2)
+    assert loaded.internal_gaps == ()
