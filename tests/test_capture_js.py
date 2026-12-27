@@ -451,8 +451,15 @@ async function runAsyncChecks() {
 
 RUN_JS = r"""
 runAsyncChecks().then(() => {
-  assert(exportedBlobs.length === 1, "expected one exported capture");
-  print("EXPORTED_JSON:" + exportedBlobs[0]);
+  if (expectBlocked) {
+    assert(!exportedBlobs.length, "conflicting feed was exported");
+    assert(!storageMap.has(targetKey), "conflicting feed advanced the target");
+    assert(alerts.length === 1 && /reload/i.test(alerts[0]), "expected reload instruction: " + alerts);
+    assert(/reload/i.test(statusEl.textContent), "HUD missing reload instruction: " + statusEl.textContent);
+  } else {
+    assert(exportedBlobs.length === 1, "expected one exported capture");
+    print("EXPORTED_JSON:" + exportedBlobs[0]);
+  }
   print("ALL_JS_CHECKS_PASSED");
 }).catch(err => {
   print("JS_TEST_ERROR:" + err.message + "\n" + (err.stack || ""));
@@ -461,9 +468,10 @@ runAsyncChecks().then(() => {
 """
 
 
-def run_capture(tmp_path, feed_js, checks_js):
+def run_capture(tmp_path, feed_js, checks_js, *, blocked=False):
     harness = tmp_path / "harness.js"
-    harness.write_text(HARNESS_JS + feed_js + MOUNT_JS + checks_js + RUN_JS, encoding="utf-8")
+    options = f"const expectBlocked = {json.dumps(blocked)};\n"
+    harness.write_text(HARNESS_JS + options + feed_js + MOUNT_JS + checks_js + RUN_JS, encoding="utf-8")
     res = subprocess.run(
         [JSC, str(harness), "--", str(CAPTURE_JS)],
         capture_output=True,
@@ -471,6 +479,9 @@ def run_capture(tmp_path, feed_js, checks_js):
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert "ALL_JS_CHECKS_PASSED" in res.stdout, res.stdout + res.stderr
+
+    if blocked:
+        return
 
     # Verify the exported JSON passes Capture Contract v1 validation in Python!
     marker = "EXPORTED_JSON:"
@@ -515,6 +526,19 @@ function appendRows(...rows) {
   activeObserverCb([{type: "childList", target: feed, addedNodes: rows, removedNodes: []}]);
 }
 
+function replaceRows(start, count, ...addedNodes) {
+  const removedNodes = feed.children.splice(start, count, ...addedNodes);
+  for (const row of removedNodes) row.parentElement = null;
+  for (const row of addedNodes) row.parentElement = feed;
+  activeObserverCb([{type: "childList", target: feed, addedNodes, removedNodes}]);
+}
+
+function indexedComment(id, index) {
+  const article = comment(id);
+  article.setAttribute("feedindex", String(index));
+  return article;
+}
+
 function postWithComment(index) {
   const card = post(index);
   card.append(comment("nested"));
@@ -557,10 +581,7 @@ async function runAsyncChecks() {
 @pytest.mark.parametrize("rows", [
     'post(0), post(3)',  # No evidence for either missing slot.
     'post(0), comment("one"), post(3)',  # One comment cannot explain two slots.
-    'post(0), comment("one"), comment("one"), post(3)',  # Duplicate rendering.
-    'post(0), comment("one"), comment("two"), comment("extra"), post(3)',
     'postWithComment(0), comment("one"), post(3)',
-    'comment("one"), comment("two"), post(0), post(3)',  # Wrong interval.
     'post(0), new FakeElement("shreddit-comment"), comment("one"), post(3)',
 ])
 def test_genuine_gap_stays_open_in_hud_export_and_archive(tmp_path, rows):
@@ -581,14 +602,12 @@ async function runAsyncChecks() {
         assert [row[:2] for row in update.open_gaps] == [("post0", "post3")]
 
 
-def test_incomplete_prefix_and_conflicting_comment_positions_remain_unverified(tmp_path):
+def test_incomplete_prefix_requires_confirmation(tmp_path):
     loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
 feed.append(comment("prefix"), post(2), comment("same"), post(4));
 """, """
 async function runAsyncChecks() {
   assert(statusEl.textContent.includes("missing top"), statusEl.textContent);
-  appendRows(comment("same"), post(6));
-  assert(statusEl.textContent.includes("2 internal feed gap"), statusEl.textContent);
   saveBtn.click();
   await Promise.resolve();
   assert(confirms[0].includes("missing top"), "expected missing top confirmation");
@@ -596,8 +615,7 @@ async function runAsyncChecks() {
 }
 """)
     assert not loaded.starts_at_top
-    assert loaded.skipped_indices == ()
-    assert loaded.internal_gaps == (("post2", "post4"), ("post4", "post6"))
+    assert loaded.skipped_indices == (3,)
 
 
 def test_comment_hydration_and_indexed_non_posts(tmp_path):
@@ -611,7 +629,7 @@ indexed.setAttribute("feedindex", "3");
 feed.append(post(0), article, ad, indexed, comment("after"), post(5));
 """, """
 async function runAsyncChecks() {
-  assert(statusEl.textContent.includes("1 missing slot"), statusEl.textContent);
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
   assert(activeObserverOpts.attributeFilter.includes("comment-id"), "watch comment hydration");
   row.setAttribute("comment-id", "t1_before");
   activeObserverCb([{type: "attributes", target: row, attributeName: "comment-id"}]);
@@ -625,28 +643,9 @@ async function runAsyncChecks() {
     assert loaded.contiguous_runs == (("post0", "post5"),)
 
 
-def test_explicit_index_supersedes_inferred_comment_slot(tmp_path):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
-feed.append(post(0), comment("same"), post(2));
-""", """
-async function runAsyncChecks() {
-  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
-  const indexed = comment("same");
-  indexed.setAttribute("feedindex", "3");
-  appendRows(indexed, post(4));
-  assert(statusEl.textContent.includes("1 missing slot"), statusEl.textContent);
-  saveBtn.click();
-  await Promise.resolve();
-  assert(confirms.length === 1, "expected gap confirmation");
-}
-""")
-    assert loaded.skipped_indices == (3,)
-    assert loaded.internal_gaps == (("post0", "post2"),)
-
-
 @pytest.mark.parametrize("index_on_article", [True, False])
 def test_indexed_comment_waits_for_matching_identity(tmp_path, index_on_article):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+    run_capture(tmp_path, COMMENT_FEED_JS + f"""
 const indexOnArticle = {json.dumps(index_on_article)};
 feed.append(post(0), comment("a"), post(2), comment("b"), post(4));
 """, """
@@ -658,39 +657,53 @@ async function runAsyncChecks() {
   const attributeName = indexOnArticle ? "comment-id" : "data-feed-element-id";
   target.setAttribute(attributeName, "t1_a");
   appendRows(indexed, post(6));
-  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  assert(statusEl.textContent.includes("Waiting"), "wait for identity reconciliation");
   target.setAttribute(attributeName, "t1_b");
   activeObserverCb([{type: "attributes", target, attributeName}]);
-  assert(statusEl.textContent.includes("1 missing slot"), statusEl.textContent);
+  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
   saveBtn.click();
 }
-""")
-    assert loaded.skipped_indices == (1, 5)
-    assert loaded.internal_gaps == (("post2", "post4"),)
+""", blocked=True)
 
 
 @pytest.mark.parametrize("setup", [
     'feed.append(post(0), new FakeElement("shreddit-comment"), comment("a"), post(2));',
     'feed.append(post(0), comment("a"), new FakeElement("shreddit-feed-ad"), post(2));',
-    'const a = comment("a"); a.append(comment("reply")); feed.append(post(0), a, post(3));',
     'feed.append(post(0), comment("a"), post(3), comment("a"), comment("b"), post(6));',
     'feed.append(post(0), comment("a"), comment("b"), post(3), comment("a"), post(6));',
+    'feed.append(post(0), comment("a"), comment("a"), post(3));',
+    'feed.append(post(0), comment("a"), comment("b"), comment("c"), post(3));',
+    'feed.append(comment("a"), comment("b"), post(0), post(3));',
+    'feed.append(post(0), comment("a"), post(1));',
+    'feed.append(post(0), indexedComment("a", 1), post(2), indexedComment("a", 3), post(4));',
+    'feed.append(post(0), comment("a"), new FakeElement("article", {"data-feed-element-id":"t3_x"}), comment("b"), post(3));',
 ])
-def test_ambiguous_rows_do_not_establish_continuity(tmp_path, setup):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + setup, """
+def test_incompatible_rows_block_export(tmp_path, setup):
+    run_capture(tmp_path, COMMENT_FEED_JS + setup, """
 async function runAsyncChecks() {
-  assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
   saveBtn.click();
-  assert(confirms.length === 1, "expected gap warning");
+}
+""", blocked=True)
+
+
+def test_nested_reply_cannot_fill_a_gap(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const a = comment("a");
+a.append(comment("reply"));
+feed.append(post(0), a, post(3));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(confirms[0].includes("internal feed gap"), "expected warning");
 }
 """)
     assert loaded.skipped_indices == ()
-    assert len(loaded.internal_gaps) == len(loaded.posts) - 1
+    assert loaded.internal_gaps == (("post0", "post3"),)
 
 
 @pytest.mark.parametrize("extra", ["a", "extra"])
 def test_later_duplicate_or_overfull_interval_revokes_prior_evidence(tmp_path, extra):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+    run_capture(tmp_path, COMMENT_FEED_JS + f"""
 const extra = comment("{extra}");
 feed.append(post(0), comment("a"), comment("b"), post(3));
 """, """
@@ -704,51 +717,70 @@ async function runAsyncChecks() {
   for (const node of added) node.parentElement = feed;
   feed.children.splice(2, 0, ...added);
   activeObserverCb([{type: "childList", target: feed, addedNodes: added, removedNodes: []}]);
-  assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
   saveBtn.click();
 }
-""")
-    assert loaded.skipped_indices == ()
-    assert loaded.internal_gaps == (("post0", "post3"),)
+""", blocked=True)
 
 
-@pytest.mark.parametrize("finish", ["recover", "save-now", "decline"])
-def test_recheck_comment_coverage_after_recovery(tmp_path, finish):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
-const finish = "{finish}";
+RECOVERY_START_JS = """
 const first = post(0);
 first.setAttribute("post-type", "crosspost");
 first.setAttribute("content-href", "/r/art/comments/orig2/example/");
-feed.append(first, comment("a"), post(2));
+"""
+
+
+@pytest.mark.parametrize("finish", ["recover", "save-now"])
+@pytest.mark.parametrize("change", [
+    'appendRows(indexedComment("a", 4), post(5));',
+    'replaceRows(1, 1); appendRows(indexedComment("a", 4), post(5));',
+    'const p = post(9); p.attrs.delete("feedindex"); replaceRows(1, 1, p);',
+    'const p = post(9); p.attrs.delete("feedindex"); const w = new FakeElement("article", {feedindex: "1"}); w.append(p); replaceRows(1, 1, w);',
+    'const p = post(9); p.setAttribute("feedindex", "2"); replaceRows(2, 1, p);',
+    'replaceRows(3, 0, comment("extra"));',
+])
+def test_contradiction_during_recovery_stops_export(tmp_path, finish, change):
+    run_capture(tmp_path, COMMENT_FEED_JS + RECOVERY_START_JS + """
+feed.append(first, comment("a"), post(2), post(3));
 """, """
 async function runAsyncChecks() {
   saveBtn.click();
   assert(pendingFetchResolvers.length === 1 && !confirms.length, "clean snapshot started recovery");
-  const indexed = comment("a");
-  indexed.setAttribute("feedindex", "3");
-  appendRows(indexed, post(4));
-  confirmResult = finish !== "decline";
+""" + change + f"""
+  const finish = "{finish}";
+""" + """
   if (finish === "save-now") saveNowBtn.click();
   else pendingFetchResolvers[0].resolve({
     ok: true, status: 200,
     text: () => Promise.resolve('<shreddit-post data-test-post="orig2" data-href="https://i.redd.it/example.png"></shreddit-post>'),
   });
   for (let i = 0; i < 20; i++) await Promise.resolve();
-  assert(confirms.length === 1 && confirms[0].includes("internal feed gap"), "expected new warning");
-  assert(!storageMap.has(targetKey), "stale coverage advanced target");
-  if (finish === "decline") {
-    assert(!exportedBlobs.length && !saveBtn.disabled, "declining leaves capture available");
-    assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
-    confirmResult = true;
-    saveBtn.click();
-    await Promise.resolve();
-    assert(fetchLog.length === 1, "recovered media kept on retry");
-  }
+}
+""", blocked=True)
+
+
+def test_declining_new_uncertainty_keeps_recovered_media_for_retry(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + RECOVERY_START_JS + """
+feed.append(first, comment("a"), post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  confirmResult = false;
+  appendRows(makePostCard({feedindex: "3"}));
+  pendingFetchResolvers[0].resolve({
+    ok: true, status: 200,
+    text: () => Promise.resolve('<shreddit-post data-test-post="orig2" data-href="https://i.redd.it/example.png"></shreddit-post>'),
+  });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert(confirms.length === 1 && confirms[0].includes("unidentified"), "expected renewed confirmation");
+  assert(!storageMap.has(targetKey) && !exportedBlobs.length && !saveBtn.disabled, "decline preserved capture");
+  confirmResult = true;
+  saveBtn.click();
+  await Promise.resolve();
+  assert(fetchLog.length === 1, "recovered media kept on retry");
 }
 """)
-    assert loaded.internal_gaps == (("post0", "post2"),)
-    assert [p["post_id"] for p in loaded.posts] == (["post0", "post2", "post4"] if finish == "decline" else ["post0", "post2"])
-    assert loaded.skipped_indices == ((3,) if finish == "decline" else ())
+    assert loaded.unidentified_count == 1
+    assert loaded.skipped_indices == (1,)
 
 
 def test_matching_explicit_index_preserves_virtualized_neighbors(tmp_path):
@@ -771,40 +803,6 @@ async function runAsyncChecks() {
 """)
     assert loaded.skipped_indices == (1, 2)
     assert loaded.internal_gaps == ()
-
-
-def test_new_unindexed_post_revokes_comment_run_during_recovery(tmp_path):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
-const first = post(0);
-first.setAttribute("post-type", "crosspost");
-first.setAttribute("content-href", "/r/art/comments/orig2/example/");
-feed.append(first, comment("a"), comment("b"), post(3), comment("other"), post(5));
-""", """
-async function runAsyncChecks() {
-  saveBtn.click();
-  assert(pendingFetchResolvers.length === 1 && !confirms.length, "clean snapshot started recovery");
-  const [removed] = feed.children.splice(2, 1);
-  removed.parentElement = null;
-  activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: [removed]}]);
-  const added = post(9);
-  added.attrs.delete("feedindex");
-  added.parentElement = feed;
-  feed.children.splice(2, 0, added);
-  activeObserverCb([{type: "childList", target: feed, addedNodes: [added], removedNodes: []}]);
-  pendingFetchResolvers[0].resolve({
-    ok: true, status: 200,
-    text: () => Promise.resolve('<shreddit-post data-test-post="orig2" data-href="https://i.redd.it/example.png"></shreddit-post>'),
-  });
-  for (let i = 0; i < 20; i++) await Promise.resolve();
-  assert(confirms.length === 1 && confirms[0].includes("internal feed gap"), "missing renewed confirmation");
-  assert(!storageMap.has(targetKey), "stale evidence advanced target");
-}
-""")
-    assert [p["post_id"] for p in loaded.posts] == ["post0", "post3", "post5"]
-    assert loaded.skipped_indices == (4,)
-    with closing(sqlite3.connect(":memory:")) as db:
-        update = capture_mod.record_capture_coverage(db, loaded)
-        assert [row[:2] for row in update.open_gaps] == [("post0", "post3")]
 
 
 def test_shorter_run_preserves_virtualized_tail_after_middle_index_hydrates(tmp_path):
@@ -830,7 +828,7 @@ async function runAsyncChecks() {
 
 
 def test_existing_barrier_widens_on_removal_but_moves_when_reordered(tmp_path):
-    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+    run_capture(tmp_path, COMMENT_FEED_JS + """
 const barrier = new FakeElement("shreddit-comment");
 feed.append(post(0), comment("a"), post(2), barrier, post(4));
 """, """
@@ -843,9 +841,164 @@ async function runAsyncChecks() {
   middle.parentElement = feed;
   feed.children.splice(2, 0, middle);
   activeObserverCb([{type: "childList", target: feed, addedNodes: [middle], removedNodes: []}]);
-  assert(statusEl.textContent.includes("2 missing slot"), "barrier now occupies slot 1");
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("change", [
+    'replaceRows(1, 2); replaceRows(1, 0, comment("c"));',
+    'replaceRows(1, 2, indexedComment("c", 1));',
+    'replaceRows(1, 2, new FakeElement("shreddit-ad-post", {feedindex: "1"}));',
+    'replaceRows(0, 5, b, a);',  # Both still fit individually before #5, but in reverse order.
+    'replaceRows(1, 2, indexedComment("a", 2));',
+    'replaceRows(1, 2, comment("c"), comment("d"));',
+    'replaceRows(1, 2, new FakeElement("article", {"data-feed-element-id": "t3_unknown"}));',
+    'replaceRows(1, 2, comment("c"), new FakeElement("article", {"data-feed-element-id": "t3_unknown"}));',
+])
+def test_retained_slots_reject_incompatible_rows(tmp_path, change):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+const a = comment("a"), b = comment("b");
+feed.append(post(0), a, b, post(3), post(4), post(5));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+""" + change + """
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+def test_comment_dehydration_and_rehydration(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const a = comment("a"), inner = a.children[0];
+feed.append(post(0), a, comment("b"), post(3));
+""", """
+async function runAsyncChecks() {
+  function setIds(outerId, innerId) {
+    a.setAttribute("data-feed-element-id", outerId);
+    inner.setAttribute("comment-id", innerId);
+    activeObserverCb([
+      {type: "attributes", target: a, attributeName: "data-feed-element-id"},
+      {type: "attributes", target: inner, attributeName: "comment-id"},
+    ]);
+  }
+  setIds("", "");
+  assert(statusEl.textContent.includes("contiguous from top"), "lost dehydrated row");
+  setIds("t1_a", "t1_other");
+  assert(statusEl.textContent.includes("Waiting"), "mismatched row must not certify continuity");
+  setIds("t1_a", "t1_a");
+  assert(statusEl.textContent.includes("contiguous from top"), "matching identity restored");
+  setIds("", "");
+  saveBtn.click();
+  assert(!confirms.length, "unnecessary confirmation");
+}
+""")
+    assert loaded.skipped_indices == (1, 2)
+
+
+def test_unhydrated_article_then_wrapper_index(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const article = new FakeElement("article", {"data-post-id": "t3_post2"});
+feed.append(post(0), comment("a"), article, comment("b"), post(4));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), "empty wrapper must finish loading");
+  const card = post(2);
+  card.attrs.delete("feedindex");
+  article.append(card);
+  activeObserverCb([{type: "childList", target: article, addedNodes: [card], removedNodes: []}]);
+  article.setAttribute("feedindex", "2");
+  activeObserverCb([{type: "attributes", target: article, attributeName: "feedindex"}]);
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
   saveBtn.click();
 }
 """)
-    assert loaded.skipped_indices == ()
-    assert loaded.internal_gaps == (("post0", "post2"), ("post2", "post4"))
+    assert [(p["post_id"], p["feed_index"]) for p in loaded.posts] == [("post0", 0), ("post2", 2), ("post4", 4)]
+    assert loaded.skipped_indices == (1, 3)
+
+
+@pytest.mark.parametrize("mask", range(8))
+def test_stable_feed_survives_every_visible_subset(tmp_path, mask):
+    # Every arrangement of posts and comments between two posts, then all 32
+    # subsets of visible rows in feed order, with and without explicit indices.
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+const mask = {mask};
+""" + """
+function row(i, indexed) {
+  if (i > 0 && i < 4 && (mask & (1 << (i-1)))) {
+    return indexed ? indexedComment("c"+i, i) : comment("c"+i);
+  }
+  return post(i);
+}
+feed.append(...[0,1,2,3,4].map(i => row(i, false)));
+""", """
+async function runAsyncChecks() {
+  for (const indexed of [false, true]) {
+    for (let visible = 0; visible < 32; visible++) {
+      const subset = [0,1,2,3,4].filter(i => visible & (1 << i)).map(i => row(i, indexed));
+      replaceRows(0, feed.children.length, ...subset);
+      assert(statusEl.textContent.includes("contiguous from top"), visible + " " + statusEl.textContent);
+    }
+  }
+  saveBtn.click();
+  assert(!confirms.length, "stable order needs no confirmation");
+}
+""")
+    assert loaded.skipped_indices == tuple(i + 1 for i in range(3) if mask & (1 << i))
+    assert loaded.starts_at_top and not loaded.internal_gaps
+
+
+@pytest.mark.parametrize("mask", [0, 1, 2, 3, 4, 5, 6])
+def test_missing_post_stays_a_gap_until_it_is_observed(tmp_path, mask):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"""
+const mask = {mask};
+""" + """
+const rows = [0,1,2,3,4].map(i => i > 0 && i < 4 && (mask & (1 << (i-1))) ? comment("c"+i) : post(i));
+const hole = [1,2,3].find(i => !(mask & (1 << (i-1))));
+feed.append(...rows.filter((_, i) => i !== hole));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
+  confirmResult = false;
+  saveBtn.click();
+  assert(confirms.length === 1 && confirms[0].includes("Example"), "expected a title to scroll back to");
+  assert(!exportedBlobs.length && !storageMap.has(targetKey), "gap advanced capture");
+  replaceRows(hole, 0, rows[hole]);
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  assert(confirms.length === 1, "filled gap still triggered confirmation");
+}
+""")
+    assert loaded.skipped_indices == tuple(i + 1 for i in range(3) if mask & (1 << i))
+    assert not loaded.internal_gaps
+
+
+def test_article_wrapped_posts_and_comments_in_batches(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+function savedArticle(i) {
+  const article = new FakeElement("article", {"data-post-id": "t3_post" + i});
+  const card = post(i);
+  card.attrs.delete("post-id");
+  card.setAttribute("permalink", "/r/example/comments/post" + i + "/title/");
+  article.append(card);
+  return article;
+}
+feed.append(savedArticle(0), comment("first"), savedArticle(2));
+""", """
+async function runAsyncChecks() {
+  const batch = new FakeElement("faceplate-batch");
+  for (const id of ["second", "third"]) {
+    const wrapper = new FakeElement("shreddit-feed-load-more-observer", {"data-feed-element-id": "t1_" + id});
+    wrapper.append(comment(id));
+    batch.append(wrapper);
+  }
+  batch.append(savedArticle(5));
+  appendRows(batch);
+  assert(statusEl.textContent.includes("3 posts captured (contiguous"), statusEl.textContent);
+  saveBtn.click();
+  assert(!confirms.length, "unexpected confirmation");
+}
+""")
+    assert loaded.contiguous_runs == (("post0", "post2", "post5"),)
+    assert loaded.skipped_indices == (1, 3, 4)
