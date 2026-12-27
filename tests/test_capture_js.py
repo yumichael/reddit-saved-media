@@ -162,9 +162,13 @@ class FakeElement {
   matches(selector) {
     return selector.split(",").map(s => s.trim()).some(part => {
       if (part === this.tagName.toLowerCase()) return true;
-      if (part === "[feedindex]") return this.hasAttribute("feedindex");
+      if (part.startsWith("[") && part.endsWith("]")) return this.hasAttribute(part.slice(1, -1));
       return false;
     });
+  }
+  contains(node) {
+    for (; node; node = node.parentElement) if (node === this) return true;
+    return false;
   }
   closest(selector) {
     let cur = this;
@@ -1073,16 +1077,20 @@ async function runAsyncChecks() {
 
 
 @pytest.mark.parametrize("views", [["ab", "ba"], ["ab", "bc", "ca"]])
-def test_partial_order_cycles_block_export(tmp_path, views):
-    run_capture(tmp_path, COMMENT_FEED_JS + f"const views = {json.dumps(views)};" + """
+def test_conflicting_partial_views_leave_the_gap_open(tmp_path, views):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const views = {json.dumps(views)};" + """
 feed.append(post(0), post(4));
 """, """
 async function runAsyncChecks() {
   for (const view of views) replaceRows(1, feed.children.length - 2, ...[...view].map(comment));
-  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
+  assert(statusEl.textContent.includes("internal feed gap"), statusEl.textContent);
   saveBtn.click();
+  await Promise.resolve();
+  assert(confirms.length === 1 && !storageMap.has(targetKey), "partial views certified coverage");
 }
-""", blocked=True)
+""")
+    assert loaded.internal_gaps == (("post0", "post4"),)
+    assert loaded.skipped_indices == ()
 
 
 def test_growing_comment_tail_needs_an_indexed_boundary(tmp_path):
@@ -1098,3 +1106,137 @@ async function runAsyncChecks() {
 }
 """)
     assert loaded.skipped_indices == tuple(range(1, 201))
+
+
+def test_promoted_identity_must_match_before_skipping(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const article = new FakeElement("article", {"data-post-id":"t3_real"});
+const ad = post(1);
+ad.setAttribute("is-promoted", "true");
+article.append(ad);
+feed.append(post(0), article, post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(alerts[0]?.includes("Waiting") && !exportedBlobs.length && !storageMap.has(targetKey), "wrong skip");
+  article.setAttribute("data-post-id", "t3_post1");
+  activeObserverCb([{type:"attributes", target:article, attributeName:"data-post-id"}]);
+  saveBtn.click();
+  assert(!confirms.length, "matching promoted row should be skipped");
+}
+""")
+    assert loaded.skipped_indices == (1,)
+
+
+def test_detached_mismatched_post_cannot_claim_slot(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const article = new FakeElement("article", {"data-post-id":"t3_post1"});
+const stale = post(9);
+stale.setAttribute("feedindex", "1");
+article.append(stale);
+feed.append(post(0), article, post(2));
+""", """
+async function runAsyncChecks() {
+  article.children.pop();
+  stale.parentElement = null;
+  const current = post(1);
+  article.append(current);
+  activeObserverCb([
+    {type:"attributes", target:stale, attributeName:"post-id"},
+    {type:"childList", target:article, removedNodes:[stale], addedNodes:[current]},
+  ]);
+  saveBtn.click();
+  assert(!confirms.length, "detached card interfered with replacement");
+}
+""")
+    assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
+
+
+@pytest.mark.parametrize("as_comment", [False, True])
+def test_reused_blank_row_waits_for_its_new_identity(tmp_path, as_comment):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const asComment = {json.dumps(as_comment)};" + """
+const row = asComment ? indexedComment("a", 1) : post(1);
+feed.append(post(0), row);
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 1);
+  row.setAttribute("feedindex", "2");
+  row.attrs.delete("post-id");
+  row.attrs.delete("data-feed-element-id");
+  if (asComment) {
+    row.children[0].attrs.delete("comment-id");
+    row.children[0].attrs.delete("data-feed-element-id");
+  }
+  appendRows(row, post(3));
+  saveBtn.click();
+  assert(alerts[0]?.includes("Waiting") && !exportedBlobs.length, "cached ID reused");
+  if (asComment) {
+    row.children[0].setAttribute("comment-id", "t1_b");
+    row.setAttribute("data-feed-element-id", "t1_b");
+  } else row.setAttribute("post-id", "t3_post2");
+  activeObserverCb([{type:"attributes", target:row, attributeName:asComment?"data-feed-element-id":"post-id"}]);
+  saveBtn.click();
+  assert(!confirms.length, "hydration should recover");
+}
+""")
+    assert loaded.skipped_indices == ((1, 2) if as_comment else ())
+    assert not loaded.internal_gaps
+
+
+def test_separate_partial_views_cannot_certify_a_trailing_interval(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), comment("a"), new FakeElement("shreddit-ad-post", {feedindex:"3"}));
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 1, comment("b"));
+  replaceRows(1, 1, new FakeElement("shreddit-ad-post", {feedindex:"1"}));
+  assert(statusEl.textContent.includes("Unverified saved comment positions"), statusEl.textContent);
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+def test_feed_replaced_before_save(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + "feed.append(post(0), post(1));", """
+async function runAsyncChecks() {
+  body.children.splice(body.children.indexOf(feed), 1, new FakeElement("shreddit-feed"));
+  saveBtn.click();
+  assert(alerts[0]?.includes("Saved feed replaced"), "saved a stale feed");
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("omit", [None, 81])
+def test_saved_scroll_with_spacers_and_comments_across_batches(tmp_path, omit):
+    # Observed row types and batch sizes, with synthetic identities and media.
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const omit = {json.dumps(omit)};" + """
+const comments = new Set([11, 82, 83, 84, 109, 112]);
+function batch(start) {
+  const group = new FakeElement("faceplate-batch");
+  for (let i = start; i < start + 25; i++) {
+    if (i !== omit) group.append(comments.has(i) ? comment("c"+i) : post(i));
+  }
+  return group;
+}
+feed.append(...Array.from({length:8}, (_, i) => post(i)));
+""", """
+async function runAsyncChecks() {
+  for (let i = 8; i < 158; i += 25) {
+    appendRows(batch(i));
+    if (i > 8) replaceRows(feed.children.length - 2, 1, new FakeElement("div"));
+  }
+  assert(statusEl.textContent.includes(omit === null ? "152 posts captured (contiguous" : "internal feed gap"),
+         statusEl.textContent);
+  for (let i = 108; i >= 8; i -= 25) replaceRows(8 + (i-8)/25, 1, batch(i));
+  saveBtn.click();
+  await Promise.resolve();
+  assert(confirms.length === Number(omit !== null), "unexpected confirmation count");
+  assert(storageMap.has(targetKey) === (omit === null), "wrong scroll target state");
+}
+""")
+    if omit is None:
+        assert loaded.skipped_indices == (11, 82, 83, 84, 109, 112)
+        assert not loaded.internal_gaps
+    else:
+        assert loaded.skipped_indices == (11, 109, 112)
+        assert loaded.internal_gaps == (("post80", "post85"),)

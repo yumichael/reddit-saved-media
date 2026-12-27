@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.3
+// @version      1.1.4
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -176,13 +176,13 @@
     // one position per identity, regardless of how Reddit rendered the row.
     const owners = new Map();
     const positions = new Map();
-    const orderConstraints = new Map();
+    const unplacedComments = new Set();
     const knownComments = new WeakMap();
     let orderChanged = false;
     let waitingForRows = false;
     const unidentifiedSlots = new Set();
     const unidentifiedNoIndex = new Set();
-    const knownCardIds = new WeakMap();
+    const knownPosts = new WeakSet();
 
     let rememberedTarget = readSavedTarget();
     let enrichController = null;
@@ -616,6 +616,7 @@
       }
       owners.set(index, id);
       positions.set(id, index);
+      unplacedComments.delete(id);
       unidentifiedSlots.delete(index);
     }
 
@@ -644,14 +645,17 @@
     function postIdentity(card) {
       const link = postId(card.getAttribute("permalink"));
       const attr = card.getAttribute("post-id");
-      const id = link || /^t3_([a-z0-9]+)$/i.exec(attr || "")?.[1]?.toLowerCase() || knownCardIds.get(card);
-      if (!id) return undefined;
+      const id = link || /^t3_([a-z0-9]+)$/i.exec(attr || "")?.[1]?.toLowerCase();
+      if (!id) {
+        if (knownPosts.has(card) || card.closest("[data-post-id], [data-feed-element-id]")) return null;
+        return undefined;
+      }
       const full = `t3_${id}`;
       if ((attr && attr.toLowerCase() !== full) || !matchesRow(card, full)) return null;
       return id;
     }
 
-    function savedCommentId(card) {
+    function savedCommentId(card, index) {
       const article = card.parentElement;
       const id = card.getAttribute("comment-id");
       const outer = article?.getAttribute("data-feed-element-id");
@@ -661,9 +665,11 @@
         knownComments.set(card, {article, id});
         return id;
       }
-      // Empty attributes on the same card are common during virtualization.
+      // A blank card can only stand in for its previous verified position.
       const prior = knownComments.get(card);
-      if (prior?.article === article && (!id || id === prior.id) && matchesRow(card, prior.id)) {
+      if (prior?.article === article && positions.has(prior.id) &&
+          (index === null || positions.get(prior.id) === index) &&
+          (!id || id === prior.id) && matchesRow(card, prior.id)) {
         return prior.id;
       }
       return null;
@@ -678,13 +684,16 @@
         return {index: cardIndex(root), id: null};
       }
       const index = cardIndex(card);
-      if (card.matches("shreddit-post") && !isPromotedPost(card)) {
+      if (card.matches("shreddit-post")) {
         const id = postIdentity(card);
-        if (id === null) waitingForRows = true;
-        return {index, id: id ? `t3_${id}` : null};
+        if (id === null) {
+          waitingForRows = true;
+          return {index, id: null};
+        }
+        if (!isPromotedPost(card)) return {index, id: id ? `t3_${id}` : null};
       }
       if (card.matches("shreddit-profile-comment")) {
-        const id = savedCommentId(card);
+        const id = savedCommentId(card, index);
         if (!id) waitingForRows = true;
         return {index, id};
       }
@@ -694,7 +703,7 @@
 
     // A partially visible interval must still fit the known feed in order.
     // Place unknowns as early as possible for validation only, never for export.
-    function fits({start, end, ids}) {
+    function fits(start, end, ids) {
       let next = start;
       for (const id of ids) {
         if (positions.has(id)) {
@@ -710,70 +719,23 @@
       return next <= end;
     }
 
-    // Share bounds and adjacent precedence edges across partial views. A
-    // growing tail adds one edge per new card, not a copy of every prefix.
-    function rememberOrder(start, end, ids) {
-      let previous;
-      for (const id of ids) {
-        let rule = orderConstraints.get(id);
-        if (!rule) {
-          rule = {start, end, after: new Set(), incoming: 0};
-          orderConstraints.set(id, rule);
-        }
-        rule.start = Math.max(rule.start, start);
-        rule.end = Math.min(rule.end, end);
-        if (previous && !previous.after.has(rule)) {
-          previous.after.add(rule);
-          rule.incoming++;
-        }
-        previous = rule;
-      }
-    }
-
-    // Propagate earliest possible positions in topological order. These are
-    // consistency checks only. Only claim() can establish an exported slot.
-    function consistentOrder() {
-      const ready = [];
-      for (const [id, rule] of orderConstraints) {
-        rule.remaining = rule.incoming;
-        rule.earliest = rule.start;
-        rule.fixed = positions.get(id);
-        if (!rule.remaining) ready.push(rule);
-      }
-      for (const rule of ready) {
-        let index = rule.fixed ?? rule.earliest;
-        if (rule.fixed === undefined) {
-          while (owners.has(index)) index++;
-        }
-        if (index < rule.earliest || index >= rule.end) return false;
-        for (const later of rule.after) {
-          later.earliest = Math.max(later.earliest, index + 1);
-          if (--later.remaining === 0) ready.push(later);
-        }
-      }
-      return ready.length === orderConstraints.size;
-    }
-
     function observeOrder() {
       waitingForRows = false;
       let start = 0;
       let ids = [];
-      const pending = [];
       const visible = new Set();
       function finish(end) {
-        if (end < start) orderChanged = true;
-        if (!ids.length) return;
-        const hasUnknown = ids.includes(null);
-        if (hasUnknown) {
-          pending.push({start, end, ids});
-          // A loading card may disappear. The identified rows on either side
-          // still constrain the order, but cannot establish a complete interval.
-          ids = ids.filter(Boolean);
-        }
-        if (!hasUnknown && ids.length === end - start && ids.every(id => id.startsWith("t1_"))) {
+        // Only a complete run observed together can establish new skips.
+        // Check partial views against verified slots without merging views.
+        if (!fits(start, end, ids)) {
+          if (ids.includes(null)) waitingForRows = true;
+          else orderChanged = true;
+        } else if (ids.length === end - start && ids.every(id => id?.startsWith("t1_"))) {
           ids.forEach((id, offset) => claim(start + offset, id));
-        } else if (ids.length) {
-          rememberOrder(start, end, ids);
+        } else if (Number.isFinite(end)) {
+          for (const id of ids) {
+            if (id?.startsWith("t1_") && !positions.has(id)) unplacedComments.add(id);
+          }
         }
         ids = [];
       }
@@ -794,12 +756,10 @@
         start = index + 1;
       }
       finish(Infinity);
-      if (!consistentOrder()) orderChanged = true;
-      if (pending.some(interval => !fits(interval))) waitingForRows = true;
     }
 
     function collect(card) {
-      if (!card.matches("shreddit-post")) return;
+      if (!feed.contains(card) || !card.matches("shreddit-post")) return;
       if (card.parentElement?.closest("shreddit-post")) return;
       if (isPromotedPost(card)) {
         unidentifiedNoIndex.delete(card);
@@ -817,7 +777,7 @@
         }
         return;
       }
-      knownCardIds.set(card, id);
+      knownPosts.add(card);
       unidentifiedNoIndex.delete(card);
       claim(idx, `t3_${id}`);
       const entry = cards.get(id) ?? {
@@ -918,7 +878,9 @@
         snapshot?.unidentifiedCount ?? 0, unidentifiedSlots.size + unidentifiedNoIndex.size
       );
       const warnings = [];
-      const blocker = orderChanged ? "Saved order changed. Reload Saved and capture again from the top." :
+      let blocker = document.querySelector("shreddit-feed") !== feed ?
+        "Saved feed replaced. Reload Saved and capture again from the top." :
+        orderChanged ? "Saved order changed. Reload Saved and capture again from the top." :
         waitingForRows ? "Waiting for Saved cards to load. If this persists, reload Saved and capture again." : "";
       if (entries.length > 0 && !startsAtTop) {
         if (firstIndex === null) {
@@ -939,6 +901,11 @@
           (totalMissing ? ` (${totalMissing} missing slot(s))` : "") +
           (title ? ` — scroll back to “${title}” and check the cards below it` : " — scroll back over the gap before saving")
         );
+      }
+      // A non-post boundary can hide a hole beyond the last captured post.
+      // Never report clean coverage while bounded comments remain unplaced.
+      if (!blocker && unplacedComments.size && !internalGaps.length && startsAtTop) {
+        blocker = "Unverified saved comment positions. Scroll back over the comments or reload Saved and capture again.";
       }
       if (duplicateIndexCount) {
         warnings.push(`${duplicateIndexCount} duplicate feedindex value(s)`);
@@ -1005,10 +972,7 @@
           positionsChanged = true;
         }
         if (positionAttributes.includes(mutation.attributeName) && !card) collectFrom(mutation.target);
-        if (mutation.type === "childList") {
-          mutation.addedNodes.forEach(collectFrom);
-          mutation.removedNodes.forEach(collectFrom);
-        }
+        if (mutation.type === "childList") mutation.addedNodes.forEach(collectFrom);
       }
       changed.forEach(collect);
       if (positionsChanged) observeOrder();
