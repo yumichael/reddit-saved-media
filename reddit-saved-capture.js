@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.6
+// @version      1.1.7
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -37,7 +37,11 @@
     "shreddit-comment",
   ].join(", ");
   const CARD_SELECTOR = `shreddit-post, ${NON_POST_SELECTOR}`;
-  const FEED_ROW_SELECTOR = `article, [feedindex], ${CARD_SELECTOR}`;
+  const FEED_ROW_SELECTOR = [
+    "article", "[feedindex]", CARD_SELECTOR,
+    "shreddit-feed-load-more-observer[data-feed-element-id]",
+    "shreddit-feed-load-more-observer[data-post-id]",
+  ].join(", ");
 
   const POST_ATTRIBUTES = [
     "permalink", "post-title", "subreddit-prefixed-name", "post-type", "content-href", "feedindex",
@@ -176,8 +180,9 @@
     // one position per identity, regardless of how Reddit rendered the row.
     const owners = new Map();
     const positions = new Map();
-    const unplacedComments = new Set();
-    const unfinishedRows = new Set();
+    const unplacedComments = new Map();
+    const unfinishedSlots = new Set();
+    const unfinishedRows = new Map();
     const knownComments = new WeakMap();
     let orderChanged = false;
     let waitingForRows = false;
@@ -610,15 +615,16 @@
 
     function claim(index, id) {
       if (index === null || !id) return;
-      if ((owners.has(index) && owners.get(index) !== id) ||
+      const bounds = unplacedComments.get(id);
+      if ((bounds && (index < bounds.start || index >= bounds.end)) ||
+          (owners.has(index) && owners.get(index) !== id) ||
           (positions.has(id) && positions.get(id) !== index)) {
         orderChanged = true;
         return;
       }
       owners.set(index, id);
       positions.set(id, index);
-      unfinishedRows.delete(index);
-      unfinishedRows.delete(id);
+      unfinishedSlots.delete(index);
       unplacedComments.delete(id);
       unidentifiedSlots.delete(index);
     }
@@ -678,19 +684,25 @@
       return null;
     }
 
+    function rowIdentity(root) {
+      return root.getAttribute("data-feed-element-id") || root.getAttribute("data-post-id");
+    }
+
     function feedRow(root) {
       const card = root.matches(CARD_SELECTOR) ? root : root.querySelector(CARD_SELECTOR);
       function unfinished(index) {
         // A spacer replacing this row is not evidence that it finished loading.
         // Prefer the slot when the card and its wrapper disagree on identity.
-        const identity = root.getAttribute("data-feed-element-id") || root.getAttribute("data-post-id");
-        unfinishedRows.add(index ?? (identity || root));
+        if (index !== null) {
+          unfinishedSlots.add(index);
+          unfinishedRows.delete(root);
+        } else {
+          unfinishedRows.set(root, rowIdentity(root) || unfinishedRows.get(root));
+        }
         waitingForRows = true;
         return {index, id: null};
       }
       if (!card || (root.matches("article") && card.closest("article") !== root)) {
-        if (!root.hasAttribute("feedindex") && !root.hasAttribute("data-feed-element-id") &&
-            !root.hasAttribute("data-post-id")) return null;
         return unfinished(cardIndex(root));
       }
       const index = cardIndex(card);
@@ -705,7 +717,7 @@
         return {index, id};
       }
       // Other non-post rows only establish a skip when explicitly indexed.
-      return {index, id: index === null ? null : `nonpost:${index}`};
+      return index === null ? unfinished(index) : {index, id: `nonpost:${index}`};
     }
 
     // A partially visible interval must still fit the known feed in order.
@@ -726,18 +738,37 @@
       return next <= end;
     }
 
+    // Test whether each bounded comment could still occupy a distinct free
+    // slot. Earliest deadlines get first choice. Never export these choices.
+    function commentsFit() {
+      const ranges = [...unplacedComments.values()].filter(range => Number.isFinite(range.end));
+      ranges.sort((a, b) => a.end - b.end);
+      const used = new Set();
+      for (const {start, end} of ranges) {
+        let slot = start;
+        while (slot < end && (owners.has(slot) || used.has(slot))) slot++;
+        if (slot >= end) return false;
+        used.add(slot);
+      }
+      return true;
+    }
+
     function observeOrder() {
       waitingForRows = false;
       let start = 0;
       let ids = [];
       const visible = new Set();
+      const verifiedRows = new Set();
       function finish(end) {
-        // Unfinished rows can disappear before the next scan. Keep the
-        // identified comments until claim() verifies their positions.
-        if (Number.isFinite(end)) {
-          for (const id of ids) {
-            if (id?.startsWith("t1_") && !positions.has(id)) unplacedComments.add(id);
-          }
+        // Intersect observed bounds even when the right boundary has not
+        // loaded. A later claim must respect the last known left boundary.
+        for (const id of ids) {
+          if (!id?.startsWith("t1_") || positions.has(id)) continue;
+          const prior = unplacedComments.get(id);
+          unplacedComments.set(id, {
+            start: Math.max(start, prior?.start ?? 0),
+            end: Math.min(end, prior?.end ?? Infinity),
+          });
         }
         // Only a complete run observed together can establish new skips.
         // Check partial views against verified slots without merging views.
@@ -751,12 +782,13 @@
       }
       for (const root of feed.querySelectorAll(FEED_ROW_SELECTOR)) {
         if (root.parentElement?.closest(FEED_ROW_SELECTOR)) continue;
-        const row = feedRow(root);
-        if (!row) continue;
-        const {index, id} = row;
-        if (id) unfinishedRows.delete(root);
-        if (id && visible.has(id)) orderChanged = true;
-        if (id) visible.add(id);
+        const {index, id} = feedRow(root);
+        if (id) {
+          unfinishedRows.delete(root);
+          if (visible.has(id)) orderChanged = true;
+          visible.add(id);
+          verifiedRows.add(rowIdentity(root) || id);
+        }
         if (index === null) {
           ids.push(id);
           continue;
@@ -767,6 +799,11 @@
         start = index + 1;
       }
       finish(Infinity);
+      // A remounted row may be a new element with the same verified ID.
+      for (const [root, identity] of unfinishedRows) {
+        if (identity && !feed.contains(root) && verifiedRows.has(identity)) unfinishedRows.delete(root);
+      }
+      if (!commentsFit()) orderChanged = true;
     }
 
     function collect(card) {
@@ -892,7 +929,7 @@
       let blocker = document.querySelector("shreddit-feed") !== feed ?
         "Saved feed replaced. Reload Saved and capture again from the top." :
         orderChanged ? "Saved order changed. Reload Saved and capture again from the top." :
-        waitingForRows || unfinishedRows.size ?
+        waitingForRows || unfinishedSlots.size || unfinishedRows.size ?
           "Waiting for Saved cards to load. Scroll back over unfinished rows or reload Saved and capture again." : "";
       if (entries.length > 0 && !startsAtTop) {
         if (firstIndex === null) {
@@ -916,7 +953,8 @@
       }
       // A non-post boundary can hide a hole beyond the last captured post.
       // Never report clean coverage while bounded comments remain unplaced.
-      if (!blocker && unplacedComments.size && !internalGaps.length && startsAtTop) {
+      if (!blocker && !internalGaps.length && startsAtTop &&
+          [...unplacedComments.values()].some(range => Number.isFinite(range.end))) {
         blocker = "Unverified saved comment positions. Scroll back over the comments or reload Saved and capture again.";
       }
       if (duplicateIndexCount) {

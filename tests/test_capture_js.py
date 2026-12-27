@@ -162,7 +162,8 @@ class FakeElement {
   matches(selector) {
     return selector.split(",").map(s => s.trim()).some(part => {
       if (part === this.tagName.toLowerCase()) return true;
-      if (part.startsWith("[") && part.endsWith("]")) return this.hasAttribute(part.slice(1, -1));
+      const attr = part.match(/^([a-z-]*)\[([a-z-]+)\]$/);
+      if (attr) return (!attr[1] || attr[1] === this.tagName.toLowerCase()) && this.hasAttribute(attr[2]);
       return false;
     });
   }
@@ -586,7 +587,7 @@ async function runAsyncChecks() {
     'post(0), post(3)',  # No evidence for either missing slot.
     'post(0), comment("one"), post(3)',  # One comment cannot explain two slots.
     'postWithComment(0), comment("one"), post(3)',
-    'post(0), new FakeElement("shreddit-comment"), comment("one"), post(3)',
+    'post(0), new FakeElement("div"), comment("one"), post(3)',
 ])
 def test_genuine_gap_stays_open_in_hud_export_and_archive(tmp_path, rows):
     loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"feed.append({rows});", """
@@ -840,7 +841,10 @@ async function runAsyncChecks() {
   const removed = feed.children.splice(1, 2);
   for (const row of removed) row.parentElement = null;
   activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: removed}]);
-  assert(statusEl.textContent.includes("1 missing slot"), "removal must preserve slot 1");
+  assert(statusEl.textContent.includes("Waiting"), "unindexed row needs verification");
+  barrier.setAttribute("feedindex", "3");
+  activeObserverCb([{type:"attributes", target:barrier, attributeName:"feedindex"}]);
+  assert(statusEl.textContent.includes("contiguous from top"), "removal must preserve slot 1");
   const middle = removed[1];
   middle.parentElement = feed;
   feed.children.splice(2, 0, middle);
@@ -1190,7 +1194,7 @@ feed.append(post(0), comment("a"), new FakeElement("shreddit-ad-post", {feedinde
 async function runAsyncChecks() {
   replaceRows(1, 1, comment("b"));
   replaceRows(1, 1, new FakeElement("shreddit-ad-post", {feedindex:"1"}));
-  assert(statusEl.textContent.includes("Unverified saved comment positions"), statusEl.textContent);
+  assert(statusEl.textContent.includes("Saved order changed"), "two comments cannot share one remaining slot");
   saveBtn.click();
 }
 """, blocked=True)
@@ -1258,13 +1262,16 @@ async function runAsyncChecks() {
 
 def test_unloading_unfinished_interval_keeps_identified_comment_unverified(tmp_path):
     run_capture(tmp_path, COMMENT_FEED_JS + """
-// The comment alone fits, but the unindexed ad prevents a verified skip.
-feed.append(post(0), comment("a"), new FakeElement("shreddit-feed-ad"),
-            new FakeElement("shreddit-ad-post", {feedindex:"2"}));
+// Resolve the ad separately so the comment remains the only blocker.
+const ad = new FakeElement("shreddit-feed-ad");
+feed.append(post(0), comment("a"), ad, new FakeElement("shreddit-ad-post", {feedindex:"2"}));
 """, """
 async function runAsyncChecks() {
   assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
   replaceRows(1, 2);
+  assert(statusEl.textContent.includes("Waiting"), "unloaded ad must remain pending");
+  ad.setAttribute("feedindex", "3");
+  appendRows(ad);
   assert(statusEl.textContent.includes("Unverified saved comment positions"), statusEl.textContent);
   saveBtn.click();
 }
@@ -1351,3 +1358,169 @@ async function runAsyncChecks() {
 }
 """)
     assert loaded.skipped_indices == (2,)
+
+
+@pytest.mark.parametrize("kind", ["wrapper", "article", "ad"])
+def test_unfinished_rows_do_not_disappear_with_spacers(tmp_path, kind):
+    run_capture(tmp_path, COMMENT_FEED_JS + f'const kind = "{kind}";' + """
+const pending = kind === "wrapper"
+  ? new FakeElement("shreddit-feed-load-more-observer", {"data-feed-element-id":"t1_a"})
+  : new FakeElement(kind === "article" ? "article" : "shreddit-feed-ad");
+if (kind === "wrapper") feed.append(post(0), post(1), pending);
+else feed.append(post(0), comment("a"), pending, post(2));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  replaceRows(2, 1, new FakeElement("div"));
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("right", [2, 3])
+def test_corrected_comment_identity_retires_old_pending_key(tmp_path, right):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const right = {right};" + """
+const row = comment("a");
+row.setAttribute("data-feed-element-id", "t1_wrong");
+feed.append(post(0), row, post(right));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  row.setAttribute("data-feed-element-id", "t1_a");
+  activeObserverCb([{type:"attributes", target:row, attributeName:"data-feed-element-id"}]);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(!alerts.length && confirms.length === Number(right === 3), statusEl.textContent);
+  assert(storageMap.has(targetKey) === (right === 2), "incorrect target update");
+}
+""")
+    assert loaded.skipped_indices == ((1,) if right == 2 else ())
+    assert bool(loaded.internal_gaps) == (right == 3)
+
+
+@pytest.mark.parametrize("change", [
+    'replaceRows(1, 1, new FakeElement("shreddit-feed-ad", {feedindex:"1"}), post(2));',
+    'replaceRows(1, 1); replaceRows(2, 0, indexedComment("a", 4));',
+    'replaceRows(1, 1); replaceRows(2, 0, comment("a"));',
+])
+def test_unrelated_gap_cannot_hide_impossible_comment_position(tmp_path, change):
+    run_capture(tmp_path, COMMENT_FEED_JS + 'feed.append(post(0), comment("a"), post(3), post(5));', """
+async function runAsyncChecks() {
+""" + change + """
+  saveBtn.click();
+  assert(!confirms.length, "a contradiction cannot be accepted as a partial capture");
+}
+""", blocked=True)
+
+
+def test_trailing_comment_cannot_move_before_its_last_anchor(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + 'feed.append(post(0), post(2), comment("a"));', """
+async function runAsyncChecks() {
+  replaceRows(2, 1);
+  replaceRows(1, 0, comment("a"));
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("kind", ["wrapper", "article", "ad", "post", "comment"])
+@pytest.mark.parametrize("transition", ["hydrate", "unload", "replace", "replace-twice"])
+@pytest.mark.parametrize("gap", [False, True])
+def test_saved_row_transitions(tmp_path, kind, transition, gap):
+    # Each sequence starts in a fresh collector. The unrelated gap must
+    # survive every transition without itself clearing an unfinished row.
+    options = json.dumps([kind, transition, gap])
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"const [kind, transition, gap] = {options};" + """
+function pending() {
+  if (kind === "wrapper") return new FakeElement("shreddit-feed-load-more-observer", {"data-feed-element-id":"t1_a"});
+  if (kind === "ad") return new FakeElement("shreddit-feed-ad");
+  if (kind === "post") return new FakeElement("article", {"data-post-id":"t3_post1"});
+  if (kind === "comment") return new FakeElement("article", {"data-feed-element-id":"t1_a"});
+  return new FakeElement("article");
+}
+const row = pending();
+feed.append(post(0), row, post(2), post(gap ? 4 : 3));
+""", """
+async function runAsyncChecks() {
+  function waiting() {
+    assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+    saveBtn.click();
+    assert(!confirms.length && !exportedBlobs.length && !storageMap.has(targetKey), "unfinished export");
+  }
+  waiting();
+  if (transition !== "hydrate") {
+    replaceRows(1, 1, new FakeElement("div"));
+    waiting();
+  }
+  // Give anonymous rows a stable key before replacing their DOM nodes.
+  if (transition.startsWith("replace")) {
+    if (kind === "ad" || kind === "article") {
+      row.setAttribute("data-feed-element-id", kind === "ad" ? "ad_1" : "t3_post1");
+      replaceRows(1, 1, row);
+      waiting();
+    }
+    if (transition === "replace-twice") {
+      const next = pending();
+      if (kind === "ad" || kind === "article") next.setAttribute("data-feed-element-id", row.getAttribute("data-feed-element-id"));
+      replaceRows(1, 1, next);
+      waiting();
+    }
+  }
+  const ready = transition.startsWith("replace") ? pending() : row;
+  if (kind === "ad") {
+    ready.setAttribute("data-feed-element-id", "ad_1");
+    ready.setAttribute("feedindex", "1");
+  } else if (kind === "wrapper") ready.append(comment("a"));
+  else if (kind === "comment") ready.append(comment("a").children[0]);
+  else ready.append(post(1));
+  if (transition === "hydrate") {
+    activeObserverCb([{type:"childList", target:ready, addedNodes:ready.children, removedNodes:[]}]);
+  } else replaceRows(1, 1, ready);
+  assert(statusEl.textContent.includes(gap ? "internal feed gap" : "contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(confirms.length === Number(gap) && storageMap.has(targetKey) === !gap, "incorrect save state");
+}
+""")
+    assert loaded.internal_gaps == ((("post2", "post4"),) if gap else ())
+    assert loaded.skipped_indices == (() if kind in ("post", "article") else (1,))
+
+
+def test_partial_export_only_closes_a_gap_with_verified_evidence(tmp_path):
+    setup = COMMENT_FEED_JS + 'feed.append(post(0), comment("a"), post(3), post(5));'
+    with closing(sqlite3.connect(":memory:")) as db:
+        first = run_capture(tmp_path, setup, "async function runAsyncChecks() { saveBtn.click(); }")
+        initial = capture_mod.record_capture_coverage(db, first)
+        assert [row[:2] for row in initial.open_gaps] == [("post0", "post3"), ("post3", "post5")]
+
+        # Removing the comment and occupying both candidate slots must not
+        # produce an importable file, even if the user would accept the other gap.
+        run_capture(tmp_path, setup, """
+async function runAsyncChecks() {
+  replaceRows(1, 1, new FakeElement("shreddit-feed-ad", {feedindex:"1"}), post(2));
+  saveBtn.click();
+}
+""", blocked=True)
+
+        verified = run_capture(tmp_path, setup, """
+async function runAsyncChecks() {
+  replaceRows(1, 1, comment("a"), post(2));
+  saveBtn.click();
+  assert(confirms.length === 1, "remaining gap needs confirmation");
+}
+""")
+        update = capture_mod.record_capture_coverage(db, verified)
+        assert update.closed_gaps == (("post0", "post3"),)
+        assert [row[:2] for row in update.open_gaps] == [("post3", "post5")]
+
+
+def test_unindexed_comment_unloading_cannot_turn_a_gap_into_clean_coverage(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), new FakeElement("shreddit-comment"), comment("one"), post(3));
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 1);
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  saveBtn.click();
+}
+""", blocked=True)
