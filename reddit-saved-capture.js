@@ -174,6 +174,7 @@
     const skippedIndices = new Set();
     const commentBounds = new Map();
     const commentRuns = new Map();
+    let previousBarriers = new WeakMap();
     const disputedSlots = new Set();
     const unidentifiedSlots = new Set();
     const unidentifiedNoIndex = new Set();
@@ -650,30 +651,53 @@
       }
     }
 
-    function recordCommentInterval(start, end, rows) {
+    function recordBarrier(row, min, max, barriers) {
+      // Virtualization can widen an existing row's possible range. Only a new
+      // row or a move to a disjoint range contradicts earlier observations.
+      const prior = previousBarriers.get(row);
+      if (prior && prior.min <= max && prior.max >= min) {
+        barriers.set(row, {min: Math.max(min, prior.min), max: Math.min(max, prior.max)});
+        return;
+      }
+      barriers.set(row, {min, max});
+      for (const [key, run] of commentRuns) {
+        if (run.start <= max && run.start + run.ids.length > min) commentRuns.delete(key);
+      }
+    }
+
+    function recordCommentInterval(start, end, rows, barriers) {
       if (!rows.length) return;
       // Even an incomplete interval constrains each comment's possible position.
       const seen = new Set();
       let disputed = rows.length > end - start;
-      for (const [offset, id] of rows.entries()) {
-        if (!id) continue;
+      for (const [offset, row] of rows.entries()) {
+        const min = start + offset;
+        const max = end - rows.length + offset;
+        const id = savedCommentId(row);
+        if (!id) {
+          recordBarrier(row, min, max, barriers);
+          continue;
+        }
         if (seen.has(id)) {
           disputed = true;
           commentBounds.set(id, null);
         }
         seen.add(id);
-        constrainComment(id, start + offset, end - rows.length + offset);
+        constrainComment(id, min, max);
       }
       if (disputed && end !== Infinity) {
         for (let slot = start; slot < end; slot++) disputedSlots.add(slot);
       }
-      // Only a complete observation can prove continuity. An unknown row is a barrier.
+      // Hydration can split a complete run. Keep each distinct observation so
+      // a shorter prefix cannot erase evidence for a virtualized tail.
       if (!disputed && seen.size === rows.length && rows.length === end - start) {
-        commentRuns.set(start, rows);
+        const ids = [...seen];
+        commentRuns.set(JSON.stringify([start, ids]), {start, ids});
       }
     }
 
     function recordCommentSlots() {
+      const barriers = new WeakMap();
       let start = 0;
       let rows = [];
       for (const row of feed.querySelectorAll(FEED_ROW_SELECTOR)) {
@@ -682,14 +706,15 @@
         if (article?.parentElement?.closest("article")) continue;
         const index = parseFeedIndex(row.getAttribute("feedindex"));
         if (index === null) {
-          rows.push(savedCommentId(row));
+          rows.push(row);
           continue;
         }
-        recordCommentInterval(start, index, rows);
+        recordCommentInterval(start, index, rows, barriers);
         start = index + 1;
         rows = [];
       }
-      recordCommentInterval(start, Infinity, rows);
+      recordCommentInterval(start, Infinity, rows, barriers);
+      previousBarriers = barriers;
     }
 
     function collect(card) {
@@ -789,7 +814,7 @@
         else postIndices.add(idx);
       }
       const effectiveSkipped = new Set([...skippedIndices].filter(idx => !postIndices.has(idx) && !knownPostIndices.has(idx)));
-      for (const [start, ids] of commentRuns) {
+      for (const {start, ids} of commentRuns.values()) {
         const valid = ids.every((id, offset) => {
           const slot = start + offset;
           const bounds = commentBounds.get(id);

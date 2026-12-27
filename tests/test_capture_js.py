@@ -771,3 +771,81 @@ async function runAsyncChecks() {
 """)
     assert loaded.skipped_indices == (1, 2)
     assert loaded.internal_gaps == ()
+
+
+def test_new_unindexed_post_revokes_comment_run_during_recovery(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const first = post(0);
+first.setAttribute("post-type", "crosspost");
+first.setAttribute("content-href", "/r/art/comments/orig2/example/");
+feed.append(first, comment("a"), comment("b"), post(3), comment("other"), post(5));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(pendingFetchResolvers.length === 1 && !confirms.length, "clean snapshot started recovery");
+  const [removed] = feed.children.splice(2, 1);
+  removed.parentElement = null;
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: [removed]}]);
+  const added = post(9);
+  added.attrs.delete("feedindex");
+  added.parentElement = feed;
+  feed.children.splice(2, 0, added);
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [added], removedNodes: []}]);
+  pendingFetchResolvers[0].resolve({
+    ok: true, status: 200,
+    text: () => Promise.resolve('<shreddit-post data-test-post="orig2" data-href="https://i.redd.it/example.png"></shreddit-post>'),
+  });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert(confirms.length === 1 && confirms[0].includes("internal feed gap"), "missing renewed confirmation");
+  assert(!storageMap.has(targetKey), "stale evidence advanced target");
+}
+""")
+    assert [p["post_id"] for p in loaded.posts] == ["post0", "post3", "post5"]
+    assert loaded.skipped_indices == (4,)
+    with closing(sqlite3.connect(":memory:")) as db:
+        update = capture_mod.record_capture_coverage(db, loaded)
+        assert [row[:2] for row in update.open_gaps] == [("post0", "post3")]
+
+
+def test_shorter_run_preserves_virtualized_tail_after_middle_index_hydrates(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const middle = comment("b");
+feed.append(post(0), comment("a"), middle, comment("c"), post(4));
+""", """
+async function runAsyncChecks() {
+  const [removed] = feed.children.splice(3, 1);
+  removed.parentElement = null;
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: [removed]}]);
+  assert(statusEl.textContent.includes("contiguous from top"), "removal lost coverage");
+  middle.setAttribute("feedindex", "2");
+  activeObserverCb([{type: "attributes", target: middle, attributeName: "feedindex"}]);
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  assert(!confirms.length, "matching middle index triggered a false warning");
+}
+""")
+    assert loaded.skipped_indices == (1, 2, 3)
+    with closing(sqlite3.connect(":memory:")) as db:
+        assert not capture_mod.record_capture_coverage(db, loaded).open_gaps
+
+
+def test_existing_barrier_widens_on_removal_but_moves_when_reordered(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const barrier = new FakeElement("shreddit-comment");
+feed.append(post(0), comment("a"), post(2), barrier, post(4));
+""", """
+async function runAsyncChecks() {
+  const removed = feed.children.splice(1, 2);
+  for (const row of removed) row.parentElement = null;
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: removed}]);
+  assert(statusEl.textContent.includes("1 missing slot"), "removal must preserve slot 1");
+  const middle = removed[1];
+  middle.parentElement = feed;
+  feed.children.splice(2, 0, middle);
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [middle], removedNodes: []}]);
+  assert(statusEl.textContent.includes("2 missing slot"), "barrier now occupies slot 1");
+  saveBtn.click();
+}
+""")
+    assert loaded.skipped_indices == ()
+    assert loaded.internal_gaps == (("post0", "post2"), ("post2", "post4"))
