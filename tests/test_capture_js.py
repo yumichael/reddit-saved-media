@@ -1002,3 +1002,99 @@ async function runAsyncChecks() {
 """)
     assert loaded.contiguous_runs == (("post0", "post2", "post5"),)
     assert loaded.skipped_indices == (1, 3, 4)
+
+
+@pytest.mark.parametrize("change", [
+    'replaceRows(1, 1, indexedComment("a", 1));',
+    'replaceRows(1, 1, new FakeElement("shreddit-feed-ad", {feedindex:"1"}));',
+    '''skeleton.setAttribute("is-promoted", "true");
+    activeObserverCb([{type:"attributes", target:skeleton, attributeName:"is-promoted"}]);''',
+])
+def test_identified_non_post_clears_skeleton_warning(tmp_path, change):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const skeleton = makePostCard({feedindex:"1"});
+feed.append(post(0), skeleton, post(2));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("unidentified"), "expected skeleton");
+""" + change + """
+  saveBtn.click();
+  await Promise.resolve();
+  assert(!confirms.length && storageMap.has(targetKey), "verified skip should be clean");
+}
+""")
+    assert loaded.skipped_indices == (1,)
+    assert loaded.unidentified_count == 0 and not loaded.internal_gaps
+
+
+@pytest.mark.parametrize("setup", [
+    'feed.append(post(0), new FakeElement("div", {feedindex:"1"}));',
+    '''const w = new FakeElement("shreddit-feed-load-more-observer", {feedindex:"4"});
+    w.append(indexedComment("a", 1)); feed.append(post(0), w, post(2));''',
+])
+def test_incomplete_or_contradictory_wrappers_stop_save(tmp_path, setup):
+    run_capture(tmp_path, COMMENT_FEED_JS + setup, """
+async function runAsyncChecks() { saveBtn.click(); }
+""", blocked=True)
+
+
+@pytest.mark.parametrize("kind", ["comment", "post", "permalink"])
+def test_mismatched_wrapper_or_card_waits_then_recovers(tmp_path, kind):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f'const kind = "{kind}";' + """
+const outer = new FakeElement("shreddit-feed-load-more-observer");
+const article = new FakeElement("article", {"data-post-id":"t3_post1"});
+const card = post(1);
+article.append(card);
+if (kind === "comment") {
+  outer.setAttribute("data-feed-element-id", "t1_wrong");
+  outer.append(comment("a"));
+} else {
+  outer.setAttribute("feedindex", "1");
+  card.setAttribute("post-id", "t3_wrong");
+  if (kind === "permalink") card.setAttribute("permalink", "/comments/post1/");
+  outer.append(article);
+}
+feed.append(post(0), outer, post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(alerts[0]?.includes("Waiting") && !exportedBlobs.length, "must wait for consistent identity");
+  const target = kind === "comment" ? outer : card;
+  const attributeName = kind === "comment" ? "data-feed-element-id" : "post-id";
+  target.setAttribute(attributeName, kind === "comment" ? "t1_a" : "t3_post1");
+  activeObserverCb([{type:"attributes", target, attributeName}]);
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  assert(!confirms.length, "temporary mismatch must not poison coverage");
+}
+""")
+    assert loaded.skipped_indices == ((1,) if kind == "comment" else ())
+    assert [p["post_id"] for p in loaded.posts] == (["post0", "post2"] if kind == "comment" else ["post0", "post1", "post2"])
+
+
+@pytest.mark.parametrize("views", [["ab", "ba"], ["ab", "bc", "ca"]])
+def test_partial_order_cycles_block_export(tmp_path, views):
+    run_capture(tmp_path, COMMENT_FEED_JS + f"const views = {json.dumps(views)};" + """
+feed.append(post(0), post(4));
+""", """
+async function runAsyncChecks() {
+  for (const view of views) replaceRows(1, feed.children.length - 2, ...[...view].map(comment));
+  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+def test_growing_comment_tail_needs_an_indexed_boundary(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + "feed.append(post(0));", """
+async function runAsyncChecks() {
+  for (let i = 1; i <= 200; i++) appendRows(comment("c"+i));
+  replaceRows(1, 100);
+  appendRows(post(201));
+  assert(statusEl.textContent.includes("internal feed gap"), "partial order alone certified skips");
+  replaceRows(1, 0, ...Array.from({length:100}, (_, i) => comment("c"+(i+1))));
+  saveBtn.click();
+  assert(!confirms.length, "matching prefixes should stay consistent");
+}
+""")
+    assert loaded.skipped_indices == tuple(range(1, 201))

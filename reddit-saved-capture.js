@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.2
+// @version      1.1.3
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -176,7 +176,7 @@
     // one position per identity, regardless of how Reddit rendered the row.
     const owners = new Map();
     const positions = new Map();
-    const partialIntervals = new Map();
+    const orderConstraints = new Map();
     const knownComments = new WeakMap();
     let orderChanged = false;
     let waitingForRows = false;
@@ -616,21 +616,46 @@
       }
       owners.set(index, id);
       positions.set(id, index);
+      unidentifiedSlots.delete(index);
     }
 
     function cardIndex(card) {
-      const own = parseFeedIndex(card.getAttribute("feedindex"));
-      const wrapper = parseFeedIndex(card.parentElement?.closest("[feedindex]")?.getAttribute("feedindex"));
-      if (own !== null && wrapper !== null && own !== wrapper) orderChanged = true;
-      return own ?? wrapper;
+      let index = null;
+      for (let node = card; node && node !== feed; node = node.parentElement) {
+        const next = parseFeedIndex(node.getAttribute("feedindex"));
+        if (next === null) continue;
+        if (index !== null && index !== next) orderChanged = true;
+        index = next;
+      }
+      return index;
+    }
+
+    function matchesRow(card, id) {
+      for (let node = card; node && node !== feed; node = node.parentElement) {
+        const rowId = node.getAttribute("data-feed-element-id");
+        const post = node.getAttribute("data-post-id");
+        if ((rowId && rowId !== id) || (post && id.startsWith("t3_") && post !== id)) return false;
+      }
+      return true;
+    }
+
+    // A mismatch can be temporary while Reddit replaces a card. Never cache
+    // or claim either identity until the card and its wrappers agree.
+    function postIdentity(card) {
+      const link = postId(card.getAttribute("permalink"));
+      const attr = card.getAttribute("post-id");
+      const id = link || /^t3_([a-z0-9]+)$/i.exec(attr || "")?.[1]?.toLowerCase() || knownCardIds.get(card);
+      if (!id) return undefined;
+      const full = `t3_${id}`;
+      if ((attr && attr.toLowerCase() !== full) || !matchesRow(card, full)) return null;
+      return id;
     }
 
     function savedCommentId(card) {
       const article = card.parentElement;
       const id = card.getAttribute("comment-id");
       const outer = article?.getAttribute("data-feed-element-id");
-      const inner = card.getAttribute("data-feed-element-id");
-      if (inner && id && inner !== id) return null;
+      if (id && !matchesRow(card, id)) return null;
       if (!article?.matches("article") || article.parentElement?.closest("article")) return null;
       if (id && id === outer && /^t1_[a-z0-9]+$/.test(id)) {
         knownComments.set(card, {article, id});
@@ -638,7 +663,7 @@
       }
       // Empty attributes on the same card are common during virtualization.
       const prior = knownComments.get(card);
-      if (prior?.article === article && [id, inner, outer].every(value => !value || value === prior.id)) {
+      if (prior?.article === article && (!id || id === prior.id) && matchesRow(card, prior.id)) {
         return prior.id;
       }
       return null;
@@ -649,14 +674,13 @@
       if (!card || (root.matches("article") && card.closest("article") !== root)) {
         if (!root.hasAttribute("feedindex") && !root.hasAttribute("data-feed-element-id") &&
             !root.hasAttribute("data-post-id")) return null;
-        if (root.matches("article")) waitingForRows = true;
+        waitingForRows = true;
         return {index: cardIndex(root), id: null};
       }
       const index = cardIndex(card);
       if (card.matches("shreddit-post") && !isPromotedPost(card)) {
-        const id = knownCardIds.get(card);
-        const wrapperId = root.getAttribute("data-post-id");
-        if (id && wrapperId && wrapperId !== `t3_${id}`) waitingForRows = true;
+        const id = postIdentity(card);
+        if (id === null) waitingForRows = true;
         return {index, id: id ? `t3_${id}` : null};
       }
       if (card.matches("shreddit-profile-comment")) {
@@ -686,6 +710,50 @@
       return next <= end;
     }
 
+    // Share bounds and adjacent precedence edges across partial views. A
+    // growing tail adds one edge per new card, not a copy of every prefix.
+    function rememberOrder(start, end, ids) {
+      let previous;
+      for (const id of ids) {
+        let rule = orderConstraints.get(id);
+        if (!rule) {
+          rule = {start, end, after: new Set(), incoming: 0};
+          orderConstraints.set(id, rule);
+        }
+        rule.start = Math.max(rule.start, start);
+        rule.end = Math.min(rule.end, end);
+        if (previous && !previous.after.has(rule)) {
+          previous.after.add(rule);
+          rule.incoming++;
+        }
+        previous = rule;
+      }
+    }
+
+    // Propagate earliest possible positions in topological order. These are
+    // consistency checks only. Only claim() can establish an exported slot.
+    function consistentOrder() {
+      const ready = [];
+      for (const [id, rule] of orderConstraints) {
+        rule.remaining = rule.incoming;
+        rule.earliest = rule.start;
+        rule.fixed = positions.get(id);
+        if (!rule.remaining) ready.push(rule);
+      }
+      for (const rule of ready) {
+        let index = rule.fixed ?? rule.earliest;
+        if (rule.fixed === undefined) {
+          while (owners.has(index)) index++;
+        }
+        if (index < rule.earliest || index >= rule.end) return false;
+        for (const later of rule.after) {
+          later.earliest = Math.max(later.earliest, index + 1);
+          if (--later.remaining === 0) ready.push(later);
+        }
+      }
+      return ready.length === orderConstraints.size;
+    }
+
     function observeOrder() {
       waitingForRows = false;
       let start = 0;
@@ -705,8 +773,7 @@
         if (!hasUnknown && ids.length === end - start && ids.every(id => id.startsWith("t1_"))) {
           ids.forEach((id, offset) => claim(start + offset, id));
         } else if (ids.length) {
-          // Keep incomplete observations until all their identities are placed.
-          partialIntervals.set(JSON.stringify([start, end, ids]), {start, end, ids});
+          rememberOrder(start, end, ids);
         }
         ids = [];
       }
@@ -727,10 +794,7 @@
         start = index + 1;
       }
       finish(Infinity);
-      for (const [key, interval] of partialIntervals) {
-        if (!fits(interval)) orderChanged = true;
-        if (interval.ids.every(id => positions.has(id))) partialIntervals.delete(key);
-      }
+      if (!consistentOrder()) orderChanged = true;
       if (pending.some(interval => !fits(interval))) waitingForRows = true;
     }
 
@@ -741,26 +805,21 @@
         unidentifiedNoIndex.delete(card);
         return;
       }
-      const permalinkId = postId(card.getAttribute("permalink"));
-      const attrId = /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
-      const idMismatch = Boolean(permalinkId && attrId && permalinkId !== attrId);
-      const id = idMismatch ? undefined : (permalinkId || attrId);
+      const id = postIdentity(card);
+      if (id === null) return;
       const idx = cardIndex(card);
       if (!id) {
         if (idx !== null) {
           unidentifiedNoIndex.delete(card);
-          if (idMismatch || !owners.get(idx)?.startsWith("t3_")) unidentifiedSlots.add(idx);
-        } else if (idMismatch || !knownCardIds.has(card)) {
+          if (!owners.get(idx)?.startsWith("t3_")) unidentifiedSlots.add(idx);
+        } else {
           unidentifiedNoIndex.add(card);
         }
         return;
       }
       knownCardIds.set(card, id);
       unidentifiedNoIndex.delete(card);
-      if (idx !== null) {
-        claim(idx, `t3_${id}`);
-        unidentifiedSlots.delete(idx);
-      }
+      claim(idx, `t3_${id}`);
       const entry = cards.get(id) ?? {
         id,
         attributes: {"post-id": `t3_${id}`},
@@ -945,7 +1004,7 @@
         if (positionAttributes.includes(mutation.attributeName) || (mutation.type === "childList" && !card)) {
           positionsChanged = true;
         }
-        if (mutation.attributeName === "feedindex" && !card) collectFrom(mutation.target);
+        if (positionAttributes.includes(mutation.attributeName) && !card) collectFrom(mutation.target);
         if (mutation.type === "childList") {
           mutation.addedNodes.forEach(collectFrom);
           mutation.removedNodes.forEach(collectFrom);
