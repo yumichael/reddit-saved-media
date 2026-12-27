@@ -1648,3 +1648,103 @@ async function runAsyncChecks() {
 """, blocked=identity != "a")
     if identity == "a":
         assert loaded.skipped_indices == (1,)
+
+
+@pytest.mark.parametrize("setup,change", [
+    ('feed.append(post(0),post(1),post(2));', """
+      replaceRows(1, 1, makePostCard({feedindex:"1"}));
+      replaceRows(1, 1, new FakeElement("div"));
+    """),
+    ("""
+      const row = new FakeElement("article", {"data-feed-element-id":"t3_missing"});
+      row.append(new FakeElement("shreddit-comment", {"comment-id":"t1_other", feedindex:"1"}));
+      feed.append(post(0), row, post(2));
+    """, ""),
+    ("""
+      const wrapper = new FakeElement("shreddit-feed-load-more-observer", {"data-feed-element-id":"t1_a"});
+      wrapper.append(comment("a"), new FakeElement("article", {"data-post-id":"t3_missing"}));
+      feed.append(post(0), wrapper, post(2));
+    """, 'replaceRows(1, 1, comment("a"));'),
+    ("""
+      const wrapper = new FakeElement("div", {feedindex:"1"});
+      wrapper.append(new FakeElement("article", {"data-post-id":"t3_missing"}));
+      feed.append(post(0), wrapper, post(2));
+    """, "replaceRows(1, 1, post(1));"),
+    ("""
+      const row = new FakeElement("article", {feedindex:"1", "data-feed-element-id":"t1_a"});
+      feed.append(post(0), row, post(2));
+    """, """
+      row.setAttribute("data-feed-element-id", "t1_b");
+      row.append(comment("b").children[0]);
+      activeObserverCb([{type:"childList", target:row, addedNodes:row.children, removedNodes:[]}]);
+    """),
+], ids=["blank-unloaded", "wrong-comment", "sibling", "nested-identity", "reused-article"])
+def test_unverified_row_cannot_certify_coverage(tmp_path, setup, change):
+    run_capture(tmp_path, COMMENT_FEED_JS + setup, """
+async function runAsyncChecks() {
+""" + change + """
+  saveBtn.click();
+  assert(!confirms.length, "a conflicting row cannot be accepted as a partial save");
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("change", [
+    'replaceRows(1, 3, comment("a"), comment("b"));',
+    'replaceRows(1, 3, comment("b"), comment("c")); replaceRows(1, 2, indexedComment("c", 1));',
+    'replaceRows(1, 3, comment("c"), comment("b")); replaceRows(1, 2, indexedComment("c", 7));',
+], ids=["prior-range", "after-known", "before-known"])
+def test_verified_comment_is_a_boundary_without_its_index(tmp_path, change):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), indexedComment("b", 5), post(8), comment("a"), post(11));
+""", """
+async function runAsyncChecks() {
+""" + change + """
+  saveBtn.click();
+  assert(!confirms.length && alerts[0]?.includes("Saved order changed"), statusEl.textContent);
+}
+""", blocked=True)
+
+
+def test_blank_replacement_can_return_with_the_verified_identity(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + "feed.append(post(0), post(1), post(2));", """
+async function runAsyncChecks() {
+  replaceRows(1, 1, makePostCard({feedindex:"1"}));
+  replaceRows(1, 1, new FakeElement("div"));
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  replaceRows(1, 1, post(1));
+  saveBtn.click();
+  assert(!confirms.length, "the original row resolved the warning");
+}
+""")
+    assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
+
+
+def test_verified_comment_anchors_a_later_complete_run(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), post(1), indexedComment("a", 2), post(4));
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 2, comment("a"), comment("b"));
+  saveBtn.click();
+  assert(!confirms.length, "verified position should bound the second comment");
+}
+""")
+    assert loaded.skipped_indices == (2, 3)
+    assert loaded.contiguous_runs == (("post0", "post1", "post4"),)
+
+
+def test_gap_counts_exclude_only_verified_skips_in_each_interval(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(indexedComment("first", 0), post(2), indexedComment("middle", 4),
+            post(6), comment("complete"), post(8), post(1000000), indexedComment("last", 1000001));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(confirms[0].includes("1 unaccounted slot(s) above"), confirms[0]);
+  assert(confirms[0].includes("2 internal feed gap(s) (999993 missing slot(s))"), confirms[0]);
+}
+""")
+    assert not loaded.starts_at_top
+    assert loaded.skipped_indices == (0, 4, 7, 1000001)
+    assert loaded.internal_gaps == (("post2", "post6"), ("post8", "post1000000"))
