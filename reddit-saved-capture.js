@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.5
+// @version      1.1.6
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -177,6 +177,7 @@
     const owners = new Map();
     const positions = new Map();
     const unplacedComments = new Set();
+    const unfinishedRows = new Set();
     const knownComments = new WeakMap();
     let orderChanged = false;
     let waitingForRows = false;
@@ -616,6 +617,8 @@
       }
       owners.set(index, id);
       positions.set(id, index);
+      unfinishedRows.delete(index);
+      unfinishedRows.delete(id);
       unplacedComments.delete(id);
       unidentifiedSlots.delete(index);
     }
@@ -677,24 +680,28 @@
 
     function feedRow(root) {
       const card = root.matches(CARD_SELECTOR) ? root : root.querySelector(CARD_SELECTOR);
+      function unfinished(index) {
+        // A spacer replacing this row is not evidence that it finished loading.
+        // Prefer the slot when the card and its wrapper disagree on identity.
+        const identity = root.getAttribute("data-feed-element-id") || root.getAttribute("data-post-id");
+        unfinishedRows.add(index ?? (identity || root));
+        waitingForRows = true;
+        return {index, id: null};
+      }
       if (!card || (root.matches("article") && card.closest("article") !== root)) {
         if (!root.hasAttribute("feedindex") && !root.hasAttribute("data-feed-element-id") &&
             !root.hasAttribute("data-post-id")) return null;
-        waitingForRows = true;
-        return {index: cardIndex(root), id: null};
+        return unfinished(cardIndex(root));
       }
       const index = cardIndex(card);
       if (card.matches("shreddit-post")) {
         const id = postIdentity(card);
-        if (id === null) {
-          waitingForRows = true;
-          return {index, id: null};
-        }
+        if (id === null) return unfinished(index);
         if (!isPromotedPost(card)) return {index, id: id ? `t3_${id}` : null};
       }
       if (card.matches("shreddit-profile-comment")) {
         const id = savedCommentId(card, index);
-        if (!id) waitingForRows = true;
+        if (!id) return unfinished(index);
         return {index, id};
       }
       // Other non-post rows only establish a skip when explicitly indexed.
@@ -735,7 +742,7 @@
         // Only a complete run observed together can establish new skips.
         // Check partial views against verified slots without merging views.
         if (!fits(start, end, ids)) {
-          if (ids.includes(null)) waitingForRows = true;
+          if (ids.includes(null) && fits(start, end, ids.filter(Boolean))) waitingForRows = true;
           else orderChanged = true;
         } else if (ids.length === end - start && ids.every(id => id?.startsWith("t1_"))) {
           ids.forEach((id, offset) => claim(start + offset, id));
@@ -747,6 +754,7 @@
         const row = feedRow(root);
         if (!row) continue;
         const {index, id} = row;
+        if (id) unfinishedRows.delete(root);
         if (id && visible.has(id)) orderChanged = true;
         if (id) visible.add(id);
         if (index === null) {
@@ -884,7 +892,8 @@
       let blocker = document.querySelector("shreddit-feed") !== feed ?
         "Saved feed replaced. Reload Saved and capture again from the top." :
         orderChanged ? "Saved order changed. Reload Saved and capture again from the top." :
-        waitingForRows ? "Waiting for Saved cards to load. If this persists, reload Saved and capture again." : "";
+        waitingForRows || unfinishedRows.size ?
+          "Waiting for Saved cards to load. Scroll back over unfinished rows or reload Saved and capture again." : "";
       if (entries.length > 0 && !startsAtTop) {
         if (firstIndex === null) {
           warnings.push("top post is missing feedindex (cannot verify start of Saved)");

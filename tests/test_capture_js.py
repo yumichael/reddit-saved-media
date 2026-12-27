@@ -1242,10 +1242,25 @@ async function runAsyncChecks() {
         assert loaded.internal_gaps == (("post80", "post85"),)
 
 
-def test_unloading_unfinished_interval_keeps_identified_comment_unverified(tmp_path):
+def test_unfinished_row_cannot_hide_comment_between_consecutive_posts(tmp_path):
     run_capture(tmp_path, COMMENT_FEED_JS + """
 const unfinished = new FakeElement("article", {"data-feed-element-id":"t3_pending"});
 feed.append(post(0), comment("a"), unfinished, post(1));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
+  replaceRows(1, 2);
+  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+def test_unloading_unfinished_interval_keeps_identified_comment_unverified(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+// The comment alone fits, but the unindexed ad prevents a verified skip.
+feed.append(post(0), comment("a"), new FakeElement("shreddit-feed-ad"),
+            new FakeElement("shreddit-ad-post", {feedindex:"2"}));
 """, """
 async function runAsyncChecks() {
   assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
@@ -1279,3 +1294,60 @@ async function runAsyncChecks() {
   assert(!saveBtn.disabled && statusEl.textContent.includes(reason), statusEl.textContent);
 }
 """, blocked=True)
+
+
+def test_unfinished_row_cannot_mask_confirmed_reordering(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), post(1), post(2), comment("a"), post(4));
+""", """
+async function runAsyncChecks() {
+  const blank = new FakeElement("article", {"data-post-id":"t3_pending"});
+  replaceRows(2, 2, comment("a"), blank, post(2));
+  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
+  replaceRows(2, 2);
+  assert(statusEl.textContent.includes("Saved order changed"), statusEl.textContent);
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("setup", [
+    'const row = new FakeElement("article", {"data-post-id":"t3_wrong"}); row.append(post(2));',
+    'const row = new FakeElement("article", {"data-post-id":"t3_post2"});',
+    'const row = new FakeElement("article", {"data-feed-element-id":"t3_post2"});',
+    'const row = new FakeElement("div", {feedindex:"2"});',
+])
+def test_unfinished_row_survives_unload_until_verified(tmp_path, setup):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + setup + """
+feed.append(post(0), post(1), row);
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  replaceRows(2, 1, new FakeElement("div"));
+  saveBtn.click();
+  await Promise.resolve();
+  assert(alerts.length === 1 && !exportedBlobs.length && !storageMap.has(targetKey), "lost unfinished row");
+  replaceRows(2, 1, post(2));
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(!confirms.length && storageMap.has(targetKey), "verified replacement should clear the warning");
+}
+""")
+    assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
+
+
+def test_unfinished_comment_needs_matching_identity_after_unload(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), new FakeElement("article", {"data-feed-element-id":"t1_saved"}));
+""", """
+async function runAsyncChecks() {
+  replaceRows(1, 1, post(1));
+  assert(statusEl.textContent.includes("Waiting"), "unrelated post cleared the pending comment");
+  appendRows(comment("saved"), post(3));
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  assert(!confirms.length, "verified comment still pending");
+}
+""")
+    assert loaded.skipped_indices == (2,)
