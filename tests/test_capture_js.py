@@ -1240,3 +1240,42 @@ async function runAsyncChecks() {
     else:
         assert loaded.skipped_indices == (11, 109, 112)
         assert loaded.internal_gaps == (("post80", "post85"),)
+
+
+def test_unloading_unfinished_interval_keeps_identified_comment_unverified(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+const unfinished = new FakeElement("article", {"data-feed-element-id":"t3_pending"});
+feed.append(post(0), comment("a"), unfinished, post(1));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  replaceRows(1, 2);
+  assert(statusEl.textContent.includes("Unverified saved comment positions"), statusEl.textContent);
+  saveBtn.click();
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("finish", ["recover", "save-now"])
+@pytest.mark.parametrize(("change", "reason"), [
+    ('body.children.splice(body.children.indexOf(feed), 1, new FakeElement("shreddit-feed"));',
+     "Saved feed replaced"),
+    ('appendRows(comment("a"), new FakeElement("shreddit-ad-post", {feedindex:"4"}));',
+     "Unverified saved comment positions"),
+])
+def test_blocked_recovery_restores_panel(tmp_path, finish, change, reason):
+    run_capture(tmp_path, COMMENT_FEED_JS + RECOVERY_START_JS + "feed.append(first, post(1));", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(pendingFetchResolvers.length === 1 && saveBtn.disabled, "expected recovery");
+""" + change + f"""
+  const reason = "{reason}";
+  const finish = "{finish}";
+""" + """
+  if (finish === "save-now") saveNowBtn.click();
+  else pendingFetchResolvers[0].resolve({ok:true, status:200, text:()=>Promise.resolve("")});
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert(alerts[0]?.includes(reason), "missing blocker alert");
+  assert(!saveBtn.disabled && statusEl.textContent.includes(reason), statusEl.textContent);
+}
+""", blocked=True)

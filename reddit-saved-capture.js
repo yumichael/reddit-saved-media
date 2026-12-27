@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.4
+// @version      1.1.5
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -725,6 +725,13 @@
       let ids = [];
       const visible = new Set();
       function finish(end) {
+        // Unfinished rows can disappear before the next scan. Keep the
+        // identified comments until claim() verifies their positions.
+        if (Number.isFinite(end)) {
+          for (const id of ids) {
+            if (id?.startsWith("t1_") && !positions.has(id)) unplacedComments.add(id);
+          }
+        }
         // Only a complete run observed together can establish new skips.
         // Check partial views against verified slots without merging views.
         if (!fits(start, end, ids)) {
@@ -732,10 +739,6 @@
           else orderChanged = true;
         } else if (ids.length === end - start && ids.every(id => id?.startsWith("t1_"))) {
           ids.forEach((id, offset) => claim(start + offset, id));
-        } else if (Number.isFinite(end)) {
-          for (const id of ids) {
-            if (id?.startsWith("t1_") && !positions.has(id)) unplacedComments.add(id);
-          }
         }
         ids = [];
       }
@@ -1129,6 +1132,7 @@
       save.disabled = true;
       save.textContent = "Recovering…";
       clearTargetBtn.disabled = true;
+      let refreshStatus = false;
       try {
         const result = await enrich(entries, enrichController.signal);
         mergeRecoveredIntoLive(entries);
@@ -1147,6 +1151,7 @@
         collectVisibleCards();
         const coverage = analyzeCoverage(entries, initialCoverage);
         if (coverage.blocker) {
+          refreshStatus = true;
           window.alert(coverage.blocker);
           return;
         }
@@ -1160,8 +1165,7 @@
             "\n\nSave anyway?"
           );
           if (!proceed) {
-            busy = false;
-            updateStatus();
+            refreshStatus = true;
             return;
           }
         }
@@ -1187,7 +1191,7 @@
         save.textContent = "Save captured Reddit posts";
         save.disabled = cards.size === 0;
         clearTargetBtn.disabled = false;
-        if (orderChanged || waitingForRows) updateStatus();
+        if (refreshStatus || orderChanged || waitingForRows) updateStatus();
       }
     });
   }
