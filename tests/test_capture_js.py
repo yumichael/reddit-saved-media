@@ -1,7 +1,9 @@
 """Tests for reddit-saved-capture.js syntax and browser HUD behavior via JavaScriptCore."""
 
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import pytest
@@ -223,8 +225,11 @@ function makePostCard(attrs) {
   return new FakeElement("shreddit-post", attrs);
 }
 
-// Seed initial remembered target in localStorage before loading the script.
 const targetKey = "local.reddit-saved-media.last-saved-top:v1:testuser";
+"""
+
+RECOVERY_FEED_JS = r"""
+// Seed initial remembered target in localStorage before loading the script.
 storageMap.set(targetKey, JSON.stringify({
   postId: "oldtop",
   anchorIds: ["oldtop", "anchor2", "anchor3"],
@@ -267,6 +272,9 @@ feed.append(makePostCard({
   "created-timestamp": "2026-12-25T08:00:00Z",
 }));
 
+"""
+
+MOUNT_JS = r"""
 // Support inertHTML(<template>) parsing for recovered shreddit-post cards in fetch responses.
 globalThis.document = {
   body,
@@ -341,6 +349,9 @@ function assert(cond, msg) {
   if (!cond) throw new Error("ASSERTION FAILED: " + msg);
 }
 
+"""
+
+RECOVERY_CHECKS_JS = r"""
 // 1. Live incomplete count, observer attribute filter, & unreached scroll target.
 assert(activeObserverOpts.attributeFilter.includes("content-href"), "observer tracks content-href");
 assert(activeObserverOpts.attributeFilter.includes("post-type"), "observer tracks post-type");
@@ -435,12 +446,13 @@ async function runAsyncChecks() {
   clearTargetBtn.click();
   assert(!storageMap.has(targetKey), "Clear target removed localStorage key");
   assert(control.style.cssText.includes("#172122"), "style returned to normal after clearing target");
-
-  // Print exported JSON payload for Python contract validation.
-  print("EXPORTED_JSON:" + exportedBlobs[0]);
 }
+"""
 
+RUN_JS = r"""
 runAsyncChecks().then(() => {
+  assert(exportedBlobs.length === 1, "expected one exported capture");
+  print("EXPORTED_JSON:" + exportedBlobs[0]);
   print("ALL_JS_CHECKS_PASSED");
 }).catch(err => {
   print("JS_TEST_ERROR:" + err.message + "\n" + (err.stack || ""));
@@ -449,9 +461,9 @@ runAsyncChecks().then(() => {
 """
 
 
-def test_capture_js_hud_scroll_target_incomplete_counts_and_cancel_save_now(tmp_path):
+def run_capture(tmp_path, feed_js, checks_js):
     harness = tmp_path / "harness.js"
-    harness.write_text(HARNESS_JS, encoding="utf-8")
+    harness.write_text(HARNESS_JS + feed_js + MOUNT_JS + checks_js + RUN_JS, encoding="utf-8")
     res = subprocess.run(
         [JSC, str(harness), "--", str(CAPTURE_JS)],
         capture_output=True,
@@ -468,10 +480,165 @@ def test_capture_js_hud_scroll_target_incomplete_counts_and_cancel_save_now(tmp_
     cap_path = tmp_path / "reddit-saved-2026-12-25T10-00-00-000Z.json"
     cap_path.write_text(exported_json, encoding="utf-8")
 
-    loaded = capture_mod.load_capture(cap_path)
+    return capture_mod.load_capture(cap_path)
+
+
+def test_capture_js_hud_scroll_target_incomplete_counts_and_cancel_save_now(tmp_path):
+    loaded = run_capture(tmp_path, RECOVERY_FEED_JS, RECOVERY_CHECKS_JS)
     assert loaded.starts_at_top is True
     assert [p["post_id"] for p in loaded.posts] == ["newtop", "xpost1", "xpost2", "anchor2", "anchor3"]
     # xpost1 kept its recovered image URL from before Cancel!
     by_id = {p["post_id"]: p for p in loaded.posts}
     assert by_id["xpost1"]["content_url"] == "https://i.redd.it/orig1.png"
     assert by_id["xpost1"]["resolved_kind"] == "image"
+
+
+COMMENT_FEED_JS = r"""
+function post(index) {
+  return makePostCard({
+    "post-id": "t3_post" + index, "feedindex": String(index),
+    "post-title": "Example", "subreddit-prefixed-name": "r/example",
+    "post-type": "image", "content-href": "https://i.redd.it/example.png",
+  });
+}
+
+function comment(id) {
+  const article = new FakeElement("article", {"data-feed-element-id": "t1_" + id});
+  article.append(new FakeElement("shreddit-profile-comment", {
+    "comment-id": "t1_" + id, "data-feed-element-id": "t1_" + id,
+  }));
+  return article;
+}
+
+function appendRows(...rows) {
+  feed.append(...rows);
+  activeObserverCb([{type: "childList", target: feed, addedNodes: rows, removedNodes: []}]);
+}
+
+function postWithComment(index) {
+  const card = post(index);
+  card.append(comment("nested"));
+  return card;
+}
+"""
+
+
+def test_saved_comment_runs_survive_virtualization_and_reach_ledger(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(comment("first"), post(1), comment("second"), post(3));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  const batch = new FakeElement("faceplate-batch");
+  const wrapper = new FakeElement("shreddit-feed-load-more-observer", {"data-feed-element-id": "t1_last"});
+  wrapper.append(comment("last"));
+  batch.append(comment("third"), wrapper);
+  appendRows(batch);
+  appendRows(post(6));
+  assert(statusEl.textContent.includes("3 posts captured (contiguous"), statusEl.textContent);
+
+  const removed = feed.children.splice(0, 5);
+  for (const node of removed) node.parentElement = null;
+  activeObserverCb([{type: "childList", target: feed, addedNodes: [], removedNodes: removed}]);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(!confirms.length, "unexpected warning: " + confirms);
+  assert(JSON.parse(storageMap.get(targetKey)).postId === "post1", "clean capture sets target");
+}
+""")
+    assert loaded.starts_at_top
+    assert loaded.skipped_indices == (0, 2, 4, 5)
+    assert loaded.contiguous_runs == (("post1", "post3", "post6"),)
+    with closing(sqlite3.connect(":memory:")) as db:
+        update = capture_mod.record_capture_coverage(db, loaded)
+        assert update.advanced_top and not update.open_gaps
+
+
+@pytest.mark.parametrize("rows", [
+    'post(0), post(3)',  # No evidence for either missing slot.
+    'post(0), comment("one"), post(3)',  # One comment cannot explain two slots.
+    'post(0), comment("one"), comment("one"), post(3)',  # Duplicate rendering.
+    'post(0), comment("one"), comment("two"), comment("extra"), post(3)',
+    'postWithComment(0), comment("one"), post(3)',
+    'comment("one"), comment("two"), post(0), post(3)',  # Wrong interval.
+    'post(0), new FakeElement("shreddit-comment"), comment("one"), post(3)',
+])
+def test_genuine_gap_stays_open_in_hud_export_and_archive(tmp_path, rows):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f"feed.append({rows});", """
+async function runAsyncChecks() {
+  appendRows(comment("next"), post(5));
+  assert(statusEl.textContent.includes("1 internal feed gap"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(confirms.length === 1 && confirms[0].includes("internal feed gap"), "expected confirmation");
+  assert(!storageMap.has(targetKey), "a gap must not advance the browser target");
+}
+""")
+    assert loaded.internal_gaps == (("post0", "post3"),)
+    assert loaded.contiguous_runs == (("post0",), ("post3", "post5"))
+    with closing(sqlite3.connect(":memory:")) as db:
+        update = capture_mod.record_capture_coverage(db, loaded)
+        assert [row[:2] for row in update.open_gaps] == [("post0", "post3")]
+
+
+def test_incomplete_prefix_and_conflicting_comment_positions_remain_unverified(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(comment("prefix"), post(2), comment("same"), post(4));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("missing top"), statusEl.textContent);
+  appendRows(comment("same"), post(6));
+  assert(statusEl.textContent.includes("2 internal feed gap"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(confirms[0].includes("missing top"), "expected missing top confirmation");
+  assert(!storageMap.has(targetKey), "mid-feed capture must not set target");
+}
+""")
+    assert not loaded.starts_at_top
+    assert loaded.skipped_indices == ()
+    assert loaded.internal_gaps == (("post2", "post4"), ("post4", "post6"))
+
+
+def test_comment_hydration_and_indexed_non_posts(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+const article = comment("before");
+const row = article.children[0];
+row.setAttribute("comment-id", "t1_mismatch");
+const ad = new FakeElement("shreddit-ad-post", {feedindex: "2"});
+const indexed = comment("indexed");
+indexed.setAttribute("feedindex", "3");
+feed.append(post(0), article, ad, indexed, comment("after"), post(5));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("1 missing slot"), statusEl.textContent);
+  assert(activeObserverOpts.attributeFilter.includes("comment-id"), "watch comment hydration");
+  row.setAttribute("comment-id", "t1_before");
+  activeObserverCb([{type: "attributes", target: row, attributeName: "comment-id"}]);
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(!confirms.length, "unexpected confirmation");
+}
+""")
+    assert loaded.skipped_indices == (1, 2, 3, 4)
+    assert loaded.contiguous_runs == (("post0", "post5"),)
+
+
+def test_explicit_index_supersedes_inferred_comment_slot(tmp_path):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + """
+feed.append(post(0), comment("same"), post(2));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  const indexed = comment("same");
+  indexed.setAttribute("feedindex", "3");
+  appendRows(indexed, post(4));
+  assert(statusEl.textContent.includes("1 missing slot"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(confirms.length === 1, "expected gap confirmation");
+}
+""")
+    assert loaded.skipped_indices == (3,)
+    assert loaded.internal_gaps == (("post0", "post2"),)

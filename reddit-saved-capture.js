@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.0
+// @version      1.1.1
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -171,6 +171,7 @@
 
     const cards = new Map();
     const skippedIndices = new Set();
+    const inferredCommentSlots = new Map();
     const unidentifiedSlots = new Set();
     const unidentifiedNoIndex = new Set();
     const knownCardIds = new WeakMap();
@@ -616,8 +617,48 @@
         Boolean(element.querySelector(NON_POST_SELECTOR)) ||
         [...element.querySelectorAll("shreddit-post")].some(isPromotedPost);
       if (isNonPost) {
+        // An explicitly indexed comment cannot also explain a different gap.
+        const comment = element.matches("shreddit-profile-comment")
+          ? element : element.querySelector("shreddit-profile-comment");
+        const id = comment?.getAttribute("comment-id");
+        if (id) inferredCommentSlots.set(id, null);
         skippedIndices.add(idx);
         unidentifiedSlots.delete(idx);
+      }
+    }
+
+    function recordCommentSlots() {
+      // Saved comments consume feed positions but can lack feedindex. Only infer a
+      // whole run witnessed together in DOM order, before Reddit virtualizes it.
+      let previous = -1; // A leading run must account for every slot from zero.
+      let comments = [];
+      const rows = feed.querySelectorAll("[feedindex], shreddit-post, shreddit-profile-comment");
+      for (const row of rows) {
+        if (row.parentElement?.closest(`shreddit-post, [feedindex], ${NON_POST_SELECTOR}`)) continue;
+        if (row.matches("shreddit-profile-comment") && !row.hasAttribute("feedindex")) {
+          const id = row.getAttribute("comment-id");
+          const article = row.parentElement;
+          if (/^t1_[a-z0-9]+$/.test(id) && article?.matches("article") &&
+              article.getAttribute("data-feed-element-id") === id) {
+            comments.push(id);
+          } else {
+            previous = null;
+          }
+          continue;
+        }
+
+        const next = parseFeedIndex(row.getAttribute("feedindex"));
+        if (previous !== null && next !== null && comments.length &&
+            next - previous - 1 === comments.length && new Set(comments).size === comments.length) {
+          for (const [offset, id] of comments.entries()) {
+            const slot = previous + offset + 1;
+            // Conflicting observations cannot establish continuity for either slot.
+            const prior = inferredCommentSlots.get(id);
+            inferredCommentSlots.set(id, prior === undefined || prior === slot ? slot : null);
+          }
+        }
+        previous = next;
+        comments = [];
       }
     }
 
@@ -718,6 +759,11 @@
         else postIndices.add(idx);
       }
       const effectiveSkipped = new Set([...skippedIndices].filter(idx => !postIndices.has(idx)));
+      for (const slot of inferredCommentSlots.values()) {
+        if (slot !== null && !knownPostIndices.has(slot) && !unidentifiedSlots.has(slot)) {
+          effectiveSkipped.add(slot);
+        }
+      }
       const firstIndex = entries.length ? parseFeedIndex(entries[0].attributes.feedindex) : null;
       const missingTopIndices = [];
       if (firstIndex !== null) {
@@ -817,14 +863,20 @@
 
     function collectVisibleCards() {
       collectFrom(feed);
+      recordCommentSlots();
       updateStatus();
     }
 
+    const positionAttributes = ["feedindex", "comment-id", "data-feed-element-id"];
     const observer = new MutationObserver((mutations) => {
       const changed = new Set();
+      let positionsChanged = false;
       for (const mutation of mutations) {
         const card = mutation.target.closest?.("shreddit-post");
         if (card) changed.add(card);
+        if (positionAttributes.includes(mutation.attributeName) || (mutation.type === "childList" && !card)) {
+          positionsChanged = true;
+        }
         const slot = mutation.target.closest?.("[feedindex]");
         if (slot) recordSkippedSlot(slot);
         if (mutation.type === "childList") {
@@ -833,11 +885,12 @@
         }
       }
       changed.forEach(collect);
+      if (positionsChanged) recordCommentSlots();
       updateStatus();
     });
     observer.observe(feed, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ["feedindex", "permalink", "post-id", "src", "pages", "content-href", "post-type"],
+      attributeFilter: [...positionAttributes, "permalink", "post-id", "src", "pages", "content-href", "post-type"],
     });
     collectVisibleCards();
 
