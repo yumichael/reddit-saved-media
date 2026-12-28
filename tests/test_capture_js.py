@@ -898,12 +898,13 @@ async function runAsyncChecks() {
     ]);
   }
   setIds("", "");
-  assert(statusEl.textContent.includes("contiguous from top"), "lost dehydrated row");
+  assert(statusEl.textContent.includes("Waiting"), "blank row must not borrow a cached ID");
+  saveBtn.click();
+  assert(!exportedBlobs.length && !storageMap.has(targetKey), "blank row advanced coverage");
   setIds("t1_a", "t1_other");
   assert(statusEl.textContent.includes("Waiting"), "mismatched row must not certify continuity");
   setIds("t1_a", "t1_a");
   assert(statusEl.textContent.includes("contiguous from top"), "matching identity restored");
-  setIds("", "");
   saveBtn.click();
   assert(!confirms.length, "unnecessary confirmation");
 }
@@ -1684,7 +1685,31 @@ async function runAsyncChecks() {
       row.append(comment("b").children[0]);
       activeObserverCb([{type:"childList", target:row, addedNodes:row.children, removedNodes:[]}]);
     """),
-], ids=["blank-unloaded", "wrong-comment", "sibling", "nested-identity", "reused-article"])
+    ("""
+      const row = new FakeElement("article", {feedindex:"1"});
+      row.append(new FakeElement("article", {"data-post-id":"t3_missing"}));
+      feed.append(post(0), row, post(2));
+    """, 'replaceRows(1, 1, comment("other"));'),
+    ("""
+      feed.append(post(0), post(1), post(2), post(3));
+    """, """
+      const blank = new FakeElement("shreddit-comment", {feedindex:"1"});
+      replaceRows(1, 2, blank);
+      blank.setAttribute("feedindex", "2");
+      activeObserverCb([{type:"attributes", target:blank, attributeName:"feedindex"}]);
+      replaceRows(1, 1, post(1));
+    """),
+    ("""
+      const card = post(1);
+      card.attrs.delete("feedindex");
+      feed.append(post(0), card, post(3));
+    """, 'replaceRows(1, 1, comment("a"), comment("b"));'),
+    ("""
+      const row = new FakeElement("article", {"data-post-id":"t3_post3"});
+      feed.append(post(0), row, post(2));
+    """, 'replaceRows(1, 1, comment("a")); appendRows(post(3));'),
+], ids=["blank-unloaded", "wrong-comment", "sibling", "nested-identity", "reused-article",
+        "nested-post", "two-unfinished-slots", "unindexed-post", "outside-original-interval"])
 def test_unverified_row_cannot_certify_coverage(tmp_path, setup, change):
     run_capture(tmp_path, COMMENT_FEED_JS + setup, """
 async function runAsyncChecks() {
@@ -1859,10 +1884,11 @@ async function runAsyncChecks() {
 
 
 @pytest.mark.parametrize("attribute", ["data-feed-element-id", "data-post-id"])
-def test_unfinished_post_article_beside_comment_blocks_skip(tmp_path, attribute):
-    run_capture(tmp_path, COMMENT_FEED_JS + f'const attr = "{attribute}";' + """
+@pytest.mark.parametrize("tag", ["article", "shreddit-feed-load-more-observer"])
+def test_unfinished_post_beside_comment_blocks_skip(tmp_path, attribute, tag):
+    run_capture(tmp_path, COMMENT_FEED_JS + f'const attr = "{attribute}", tag = "{tag}";' + """
 const row = comment("a");
-row.append(new FakeElement("article", {[attr]:"t3_missing"}));
+row.append(new FakeElement(tag, {[attr]:"t3_missing"}));
 feed.append(post(0), row, post(2));
 """, """
 async function runAsyncChecks() {
