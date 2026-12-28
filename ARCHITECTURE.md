@@ -158,12 +158,6 @@ Queue filenames pack seven space-free metadata fields (subreddit, author, post d
 
 Staying well below APFS's 255-byte limit leaves headroom for temporary prefixes and cloud-sync suffixes. Encoding identity directly in the filename also makes `reddit-saved-restore rebuild` possible if both local state and backups are lost—which creates a strict coupling between filename generation and restore parsing.
 
-### Review policy
-
-Evaluate review findings by their effect on users. Fix failures of supported behavior and add proportionate, general safeguards against consequential changes. A synthetic example demonstrates a possible consequence. Establish separately whether the scenario occurs in supported use before adding specialized handling.
-
-Decline speculative recovery logic, changes with no meaningful user benefit, and fixes whose complexity outweighs their benefit. Preserve prior decisions unless new evidence changes the tradeoff. Record the reasoning when declining a finding so a variation of the same scenario does not restart the debate.
-
 ### Reddit Platform and Media-Host Constraints
 
 **Design for changes in Reddit.** Base normal behavior on observations of the live site and its responses. Check assumptions wherever a frontend or API change could silently lose posts, reduce media quality, or falsely mark an archive complete. Preserve verified data, make uncertainty visible with an actionable warning, and stop operations that would record contradictory evidence. When an unfamiliar layout makes coverage ambiguous, stop and explain what could not be verified. Add support for new layouts after observing them and reproducing the failure in a focused test.
