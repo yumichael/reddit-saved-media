@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.0
+// @version      1.2.0
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -29,6 +29,7 @@
   const controlId = "local-saved-post-capture";
   if (document.getElementById(controlId)) return;
 
+  const COMMENT_ID = /^t1_[a-z0-9]+$/;
   const NON_POST_SELECTOR = [
     "shreddit-ad-post",
     "shreddit-dynamic-ad-link",
@@ -36,6 +37,8 @@
     "shreddit-profile-comment",
     "shreddit-comment",
   ].join(", ");
+  const CARD_SELECTOR = `shreddit-post, ${NON_POST_SELECTOR}`;
+  const FEED_ROW_SELECTOR = `article, [feedindex], ${CARD_SELECTOR}`;
 
   const POST_ATTRIBUTES = [
     "permalink", "post-title", "subreddit-prefixed-name", "post-type", "content-href", "feedindex",
@@ -170,11 +173,15 @@
     if (document.getElementById(controlId) || !document.body) return;
 
     const cards = new Map();
-    const skippedIndices = new Set();
+    // Verified facts for one stable feed: one owner per slot and one slot per identity.
+    const owners = new Map();
+    const positions = new Map();
+    let unexpectedLayout = false;
+    let orderChanged = false;
+    let waitingForRows = false;
     const unidentifiedSlots = new Set();
     const unidentifiedNoIndex = new Set();
-    const knownCardIds = new WeakMap();
-    const knownPostIndices = new Set();
+    const knownPosts = new WeakSet();
 
     let rememberedTarget = readSavedTarget();
     let enrichController = null;
@@ -592,67 +599,185 @@
     }
 
     function parseFeedIndex(value) {
-      return /^\d+$/.test(value ?? "") ? Number(value) : null;
+      return /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) ? Number(value) : null;
     }
 
     function isPromotedPost(card) {
       return card.hasAttribute("is-promoted") && card.getAttribute("is-promoted") !== "false";
     }
 
-    function recordSkippedSlot(element) {
-      if (element.nodeType !== Node.ELEMENT_NODE) return;
-      const idx = parseFeedIndex(element.getAttribute("feedindex"));
-      if (idx === null) return;
-      if (element.matches("shreddit-post")) {
-        if (isPromotedPost(element)) {
-          skippedIndices.add(idx);
-          unidentifiedSlots.delete(idx);
-        }
+    function claim(index, id) {
+      if (index === null || !id) return;
+      if ((owners.has(index) && owners.get(index) !== id) ||
+          (positions.has(id) && positions.get(id) !== index)) {
+        orderChanged = true;
         return;
       }
-      const hasRegularPost = [...element.querySelectorAll("shreddit-post")].some(post => !isPromotedPost(post));
-      if (hasRegularPost) return;
-      const isNonPost = element.matches(NON_POST_SELECTOR) ||
-        Boolean(element.querySelector(NON_POST_SELECTOR)) ||
-        [...element.querySelectorAll("shreddit-post")].some(isPromotedPost);
-      if (isNonPost) {
-        skippedIndices.add(idx);
-        unidentifiedSlots.delete(idx);
+      owners.set(index, id);
+      positions.set(id, index);
+      unidentifiedSlots.delete(index);
+    }
+
+    function cardIndex(card) {
+      let index = null;
+      for (let node = card; node && node !== feed; node = node.parentElement) {
+        const next = parseFeedIndex(node.getAttribute("feedindex"));
+        if (next === null) continue;
+        if (index !== null && index !== next) orderChanged = true;
+        index = next;
       }
+      return index;
+    }
+
+    function matchesRow(card, id) {
+      for (let node = card; node && node !== feed; node = node.parentElement) {
+        const rowId = node.getAttribute("data-feed-element-id");
+        const post = node.getAttribute("data-post-id");
+        if ((rowId && rowId !== id) || (post && id.startsWith("t3_") && post !== id)) return false;
+      }
+      return true;
+    }
+
+    // A mismatch can be temporary while Reddit replaces a card. Never cache
+    // or claim either identity until the card and its wrappers agree.
+    function postIdentity(card) {
+      const link = postId(card.getAttribute("permalink"));
+      const attr = card.getAttribute("post-id");
+      const id = link || /^t3_([a-z0-9]+)$/i.exec(attr || "")?.[1]?.toLowerCase();
+      if (!id) {
+        if (knownPosts.has(card) || card.closest("[data-post-id], [data-feed-element-id]")) return null;
+        return undefined;
+      }
+      const full = `t3_${id}`;
+      if ((attr && attr.toLowerCase() !== full) || !matchesRow(card, full)) return null;
+      return id;
+    }
+
+    // Follow one unambiguous path through articles and indexed wrappers to a card.
+    // Nested comment replies belong to their parent comment; other branches are ambiguous.
+    function feedRow(root) {
+      let row = root;
+      while (!row.matches(CARD_SELECTOR)) {
+        const children = [...row.querySelectorAll(FEED_ROW_SELECTOR)].filter(node =>
+          node.parentElement.closest(FEED_ROW_SELECTOR) === row &&
+          !(row.matches("article") && node.matches("article") &&
+            COMMENT_ID.test(node.getAttribute("data-feed-element-id"))));
+        if (children.length > 1) unexpectedLayout = true;
+        if (children.length !== 1) break;
+        row = children[0];
+      }
+
+      const index = cardIndex(row);
+      const card = row.matches(CARD_SELECTOR) ? row : null;
+      function wait(slot) {
+        waitingForRows = true;
+        if (slot !== null && !owners.has(slot)) unidentifiedSlots.add(slot);
+        return {index: slot, id: null};
+      }
+      if (!card) return wait(index);
+      if (card.matches("shreddit-post")) {
+        const id = postIdentity(card);
+        if (id === null) return wait(index);
+        if (!isPromotedPost(card)) {
+          if (!id && owners.has(index)) return wait(index);
+          return {index, id: id ? `t3_${id}` : null};
+        }
+      }
+      if (card.matches("shreddit-profile-comment")) {
+        const id = card.getAttribute("comment-id");
+        if (!COMMENT_ID.test(id) || !card.parentElement?.matches("article") ||
+            card.parentElement.getAttribute("data-feed-element-id") !== id || !matchesRow(card, id)) {
+          return wait(index);
+        }
+        return {index, id};
+      }
+      // Ads, promoted posts, and indexed shreddit-comment cards must agree with enclosing wrappers.
+      if (index === null) return wait(null);
+      let identity;
+      for (let node = card; node && node !== feed; node = node.parentElement) {
+        for (const name of ["data-feed-element-id", "data-post-id", "post-id", "comment-id"]) {
+          const value = node.getAttribute(name);
+          if (!value) continue;
+          if (identity && identity !== value) return wait(index);
+          identity = value;
+        }
+      }
+      if (card.matches("shreddit-comment")) {
+        if (!COMMENT_ID.test(identity)) return wait(index);
+        return {index, id: identity};
+      }
+      return {index, id: `nonpost:${index}`, identity};
+    }
+
+    function observeOrder() {
+      waitingForRows = false;
+      let start = 0;
+      let interval = [];
+      const seen = new Set();
+
+      function finish(end) {
+        if (end < start) orderChanged = true;
+        if (Number.isFinite(end) && interval.length > end - start) {
+          orderChanged = true;
+        }
+        // Claim unindexed saved comments only when they fill the exact space between verified boundaries.
+        if (Number.isFinite(end) && interval.length > 0 && interval.length === end - start) {
+          if (interval.every(row => COMMENT_ID.test(row.id))) {
+            interval.forEach(({id}, offset) => claim(start + offset, id));
+          } else {
+            interval.forEach(({id}, offset) => {
+              if (id && owners.has(start + offset) && owners.get(start + offset) !== id) {
+                orderChanged = true;
+              }
+            });
+          }
+        }
+        interval = [];
+      }
+
+      for (const root of feed.querySelectorAll(FEED_ROW_SELECTOR)) {
+        if (root.parentElement?.closest(FEED_ROW_SELECTOR)) continue;
+        const row = feedRow(root);
+        const {index, id, identity} = row;
+        if (id) {
+          const key = identity || id;
+          if (seen.has(key)) orderChanged = true;
+          seen.add(key);
+        }
+        const boundary = index ?? positions.get(id);
+        if (boundary === undefined) {
+          interval.push(row);
+          continue;
+        }
+        finish(boundary);
+        claim(boundary, id);
+        start = boundary + 1;
+      }
+      finish(Infinity);
     }
 
     function collect(card) {
-      if (!card.matches("shreddit-post")) return;
+      if (!feed.contains(card) || !card.matches("shreddit-post")) return;
       if (card.parentElement?.closest("shreddit-post")) return;
       if (isPromotedPost(card)) {
-        const promotedIdx = parseFeedIndex(card.getAttribute("feedindex") ?? card.closest("[feedindex]")?.getAttribute("feedindex"));
-        if (promotedIdx !== null) {
-          skippedIndices.add(promotedIdx);
-          unidentifiedSlots.delete(promotedIdx);
-        }
         unidentifiedNoIndex.delete(card);
         return;
       }
-      const permalinkId = postId(card.getAttribute("permalink"));
-      const attrId = /^t3_([a-z0-9]+)$/i.exec(card.getAttribute("post-id") || "")?.[1]?.toLowerCase();
-      const idMismatch = Boolean(permalinkId && attrId && permalinkId !== attrId);
-      const id = idMismatch ? undefined : (permalinkId || attrId);
-      const idx = parseFeedIndex(card.getAttribute("feedindex"));
+      const id = postIdentity(card);
+      if (id === null) return;
+      const idx = cardIndex(card);
       if (!id) {
         if (idx !== null) {
           unidentifiedNoIndex.delete(card);
-          if (idMismatch || !knownPostIndices.has(idx)) unidentifiedSlots.add(idx);
-        } else if (idMismatch || !knownCardIds.has(card)) {
+          if (!owners.get(idx)?.startsWith("t3_")) unidentifiedSlots.add(idx);
+        } else {
           unidentifiedNoIndex.add(card);
         }
         return;
       }
-      knownCardIds.set(card, id);
+      knownPosts.add(card);
       unidentifiedNoIndex.delete(card);
-      if (idx !== null) {
-        knownPostIndices.add(idx);
-        unidentifiedSlots.delete(idx);
-      }
+      claim(idx, `t3_${id}`);
       const entry = cards.get(id) ?? {
         id,
         attributes: {"post-id": `t3_${id}`},
@@ -669,6 +794,7 @@
           entry.attributes[name] = value;
         }
       }
+      if (idx !== null) entry.attributes.feedindex = String(idx);
       captureMedia(card, entry);
       cards.set(id, entry);
     }
@@ -676,17 +802,7 @@
     function collectFrom(node) {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.matches("shreddit-post")) collect(node);
-      if (node.hasAttribute("feedindex")) recordSkippedSlot(node);
-      if (node.matches(NON_POST_SELECTOR)) {
-        const container = node.closest("[feedindex]");
-        if (container) recordSkippedSlot(container);
-      }
       node.querySelectorAll("shreddit-post").forEach(collect);
-      node.querySelectorAll("[feedindex]").forEach(recordSkippedSlot);
-      node.querySelectorAll(NON_POST_SELECTOR).forEach(el => {
-        const container = el.closest("[feedindex]");
-        if (container) recordSkippedSlot(container);
-      });
     }
 
     function position(entry) {
@@ -707,7 +823,7 @@
       }));
     }
 
-    function analyzeCoverage(entries) {
+    function analyzeCoverage(entries, snapshot = null) {
       const postIndices = new Set();
       let duplicateIndexCount = 0;
       let missingIndexCount = 0;
@@ -717,59 +833,60 @@
         else if (postIndices.has(idx)) duplicateIndexCount += 1;
         else postIndices.add(idx);
       }
-      const effectiveSkipped = new Set([...skippedIndices].filter(idx => !postIndices.has(idx)));
+      const snapshotSkips = snapshot && new Set(snapshot.effectiveSkipped);
+      const effectiveSkipped = [];
+      for (const [index, owner] of owners) {
+        if (!owner.startsWith("t3_") && !postIndices.has(index) && !unidentifiedSlots.has(index) &&
+            (!snapshotSkips || snapshotSkips.has(index))) effectiveSkipped.push(index);
+      }
+      effectiveSkipped.sort((a, b) => a - b);
+
+      // Both lists are sorted. Count holes without allocating an entry for
+      // every missing position, even if Reddit changes its numbering.
       const firstIndex = entries.length ? parseFeedIndex(entries[0].attributes.feedindex) : null;
-      const missingTopIndices = [];
-      if (firstIndex !== null) {
-        for (let slot = 0; slot < firstIndex; slot += 1) {
-          if (!effectiveSkipped.has(slot)) missingTopIndices.push(slot);
+      let skip = 0, start = 0, missingTop = 0, totalMissing = 0, gapCount = 0;
+      let firstGap;
+      for (let i = 0; i < entries.length; i++) {
+        const end = parseFeedIndex(entries[i].attributes.feedindex);
+        const before = skip;
+        while (end !== null && skip < effectiveSkipped.length && effectiveSkipped[skip] < end) skip++;
+        const missing = end === null ? 0 : Math.max(0, end - start - (skip - before));
+        if (!i) missingTop = missing;
+        else if (missing || end === null) {
+          gapCount++;
+          totalMissing += missing;
+          firstGap ??= entries[i - 1];
         }
+        if (end !== null) start = end + 1;
       }
-      const startsAtTop = entries.length > 0 && firstIndex !== null && missingTopIndices.length === 0;
+      const startsAtTop = firstIndex !== null && missingTop === 0;
 
-      const internalGaps = [];
-      for (let i = 0; i < entries.length - 1; i += 1) {
-        const prevIdx = parseFeedIndex(entries[i].attributes.feedindex);
-        const nextIdx = parseFeedIndex(entries[i + 1].attributes.feedindex);
-        if (prevIdx === null || nextIdx === null) {
-          internalGaps.push({
-            newerId: entries[i].id,
-            olderId: entries[i + 1].id,
-            missingIndices: [],
-          });
-          continue;
-        }
-        const missing = [];
-        for (let slot = prevIdx + 1; slot < nextIdx; slot += 1) {
-          if (!effectiveSkipped.has(slot)) missing.push(slot);
-        }
-        if (missing.length) {
-          internalGaps.push({
-            newerId: entries[i].id,
-            olderId: entries[i + 1].id,
-            missingIndices: missing,
-          });
-        }
-      }
-
-      const unidentifiedCount = unidentifiedSlots.size + unidentifiedNoIndex.size;
+      const unidentifiedCount = Math.max(
+        snapshot?.unidentifiedCount ?? 0, unidentifiedSlots.size + unidentifiedNoIndex.size
+      );
       const warnings = [];
+      const blocker = document.querySelector("shreddit-feed") !== feed ?
+        "Saved feed replaced. Reload Saved and capture again from the top." :
+        orderChanged ? "Saved order changed. Reload Saved and capture again from the top." :
+        unexpectedLayout ? "Unexpected Saved layout. Multiple rows share one feed position. Reload Saved and capture again from the top." :
+        waitingForRows ?
+          "Waiting for Saved cards to load. Scroll back over unfinished rows or reload Saved and capture again from the top." : "";
       if (entries.length > 0 && !startsAtTop) {
         if (firstIndex === null) {
           warnings.push("top post is missing feedindex (cannot verify start of Saved)");
         } else {
           warnings.push(
             `missing top of Saved: first captured slot is #${firstIndex} ` +
-            `(${missingTopIndices.length} unaccounted slot(s) above it — scroll to the very top)`
+            `(${missingTop} unaccounted slot(s) above it — scroll to the very top)`
           );
         }
       }
-      if (internalGaps.length) {
-        const totalMissing = internalGaps.reduce((sum, gap) => sum + gap.missingIndices.length, 0);
+      if (gapCount) {
+        const title = shortLabel(firstGap.attributes["post-title"]);
         warnings.push(
-          `${internalGaps.length} internal feed gap(s)` +
+          `${gapCount} internal feed gap(s)` +
           (totalMissing ? ` (${totalMissing} missing slot(s))` : "") +
-          " — scroll back over the gap before saving"
+          (title ? ` — scroll back to “${title}” and check the cards below it` : " — scroll back over the gap before saving")
         );
       }
       if (duplicateIndexCount) {
@@ -783,11 +900,11 @@
       }
 
       return {
+        blocker,
         startsAtTop,
-        effectiveSkipped: [...effectiveSkipped].sort((a, b) => a - b),
-        internalGaps,
+        missingSlotCount: missingTop + totalMissing,
+        effectiveSkipped,
         duplicateIndexCount,
-        missingIndexCount,
         unidentifiedCount,
         warnings,
       };
@@ -801,7 +918,10 @@
       const coverage = analyzeCoverage(entries);
       const incomplete = countIncomplete(entries);
       const overlap = renderTargetRow(entries);
-      if (coverage.warnings.length) {
+      if (coverage.blocker) {
+        control.style.cssText = ALERT_STYLE;
+        status.textContent = `${entries.length} posts captured. ${coverage.blocker}`;
+      } else if (coverage.warnings.length) {
         control.style.cssText = ALERT_STYLE;
         const incNote = incomplete ? `, ${incomplete} incomplete` : "";
         status.textContent = `WARNING (${entries.length} posts${incNote}): ${coverage.warnings.join("; ")}.`;
@@ -817,27 +937,30 @@
 
     function collectVisibleCards() {
       collectFrom(feed);
+      observeOrder();
       updateStatus();
     }
 
+    const positionAttributes = ["feedindex", "comment-id", "data-feed-element-id", "data-post-id", "post-id", "permalink", "is-promoted"];
     const observer = new MutationObserver((mutations) => {
       const changed = new Set();
+      let positionsChanged = false;
       for (const mutation of mutations) {
         const card = mutation.target.closest?.("shreddit-post");
         if (card) changed.add(card);
-        const slot = mutation.target.closest?.("[feedindex]");
-        if (slot) recordSkippedSlot(slot);
-        if (mutation.type === "childList") {
-          mutation.addedNodes.forEach(collectFrom);
-          mutation.removedNodes.forEach(collectFrom);
+        if (positionAttributes.includes(mutation.attributeName) || (mutation.type === "childList" && !card)) {
+          positionsChanged = true;
         }
+        if (positionAttributes.includes(mutation.attributeName) && !card) collectFrom(mutation.target);
+        if (mutation.type === "childList") mutation.addedNodes.forEach(collectFrom);
       }
       changed.forEach(collect);
+      if (positionsChanged) observeOrder();
       updateStatus();
     });
     observer.observe(feed, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ["feedindex", "permalink", "post-id", "src", "pages", "content-href", "post-type"],
+      attributeFilter: [...positionAttributes, "src", "pages", "content-href", "post-type"],
     });
     collectVisibleCards();
 
@@ -952,16 +1075,20 @@
       const capturedAt = new Date().toISOString();
       const entries = snapshotEntries(orderedEntries());
       if (!entries.length) return;
-      const coverage = analyzeCoverage(entries);
-      if (coverage.duplicateIndexCount) {
+      const initialCoverage = analyzeCoverage(entries);
+      if (initialCoverage.blocker) {
+        window.alert(initialCoverage.blocker);
+        return;
+      }
+      if (initialCoverage.duplicateIndexCount) {
         window.alert(
-          `Cannot save capture: ${coverage.duplicateIndexCount} duplicate feedindex value(s) detected. ` +
+          `Cannot save capture: ${initialCoverage.duplicateIndexCount} duplicate feedindex value(s) detected. ` +
           "Scroll briefly or reload the Saved page so Reddit assigns unique feed positions before saving."
         );
         return;
       }
       const overlap = checkTargetOverlap(entries, rememberedTarget);
-      const confirmItems = [...coverage.warnings];
+      const confirmItems = [...initialCoverage.warnings];
       if (overlap.hasTarget && !overlap.reached) {
         confirmItems.push(
           `have not reached remembered last capture target (${rememberedTarget.postId}) — ` +
@@ -982,12 +1109,18 @@
       save.disabled = true;
       save.textContent = "Recovering…";
       clearTargetBtn.disabled = true;
+      let refreshStatus = false;
       try {
         const result = await enrich(entries, enrichController.signal);
         mergeRecoveredIntoLive(entries);
         if (result.action === "cancel") {
+          collectVisibleCards();
           const liveEntries = orderedEntries();
           const liveCoverage = analyzeCoverage(liveEntries);
+          if (liveCoverage.blocker) {
+            refreshStatus = true;
+            return;
+          }
           const liveOverlap = renderTargetRow(liveEntries);
           control.style.cssText = liveCoverage.warnings.length
             ? ALERT_STYLE
@@ -996,6 +1129,27 @@
             `Recovery cancelled (${result.recovered} recovered, ${result.noMedia} confirmed empty kept in memory; ` +
             `${result.remaining} still incomplete).`;
           return;
+        }
+        collectVisibleCards();
+        const coverage = analyzeCoverage(entries, initialCoverage);
+        if (coverage.blocker) {
+          refreshStatus = true;
+          window.alert(coverage.blocker);
+          return;
+        }
+        // Revalidation can only remove skips from the original snapshot.
+        const worsened = coverage.unidentifiedCount > initialCoverage.unidentifiedCount ||
+          coverage.missingSlotCount > initialCoverage.missingSlotCount;
+        if (worsened) {
+          const proceed = window.confirm(
+            "Capture coverage changed during recovery.\n\n" +
+            coverage.warnings.map(item => `- ${item}`).join("\n") +
+            "\n\nSave anyway?"
+          );
+          if (!proceed) {
+            refreshStatus = true;
+            return;
+          }
         }
         exportEntries(entries, coverage, capturedAt);
         rememberTopTarget(entries, coverage, capturedAt);
@@ -1019,6 +1173,7 @@
         save.textContent = "Save captured Reddit posts";
         save.disabled = cards.size === 0;
         clearTargetBtn.disabled = false;
+        if (refreshStatus || orderChanged || unexpectedLayout || waitingForRows) updateStatus();
       }
     });
   }
