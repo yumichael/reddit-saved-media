@@ -669,21 +669,17 @@
 
       const index = cardIndex(row);
       const card = row.matches(CARD_SELECTOR) ? row : null;
-      if (!card) {
+      function wait(slot) {
         waitingForRows = true;
-        return {index, id: null};
+        if (slot !== null && !owners.has(slot)) unidentifiedSlots.add(slot);
+        return {index: slot, id: null};
       }
+      if (!card) return wait(index);
       if (card.matches("shreddit-post")) {
         const id = postIdentity(card);
-        if (id === null) {
-          waitingForRows = true;
-          return {index, id: null};
-        }
+        if (id === null) return wait(index);
         if (!isPromotedPost(card)) {
-          if (!id && owners.has(index)) {
-            waitingForRows = true;
-            return {index, id: null};
-          }
+          if (!id && owners.has(index)) return wait(index);
           return {index, id: id ? `t3_${id}` : null};
         }
       }
@@ -691,33 +687,23 @@
         const id = card.getAttribute("comment-id");
         if (!COMMENT_ID.test(id) || !card.parentElement?.matches("article") ||
             card.parentElement.getAttribute("data-feed-element-id") !== id || !matchesRow(card, id)) {
-          waitingForRows = true;
-          return {index, id: null};
+          return wait(index);
         }
         return {index, id};
       }
       // Ads, promoted posts, and indexed shreddit-comment cards must agree with enclosing wrappers.
-      if (index === null) {
-        waitingForRows = true;
-        return {index: null, id: null};
-      }
+      if (index === null) return wait(null);
       let identity;
       for (let node = card; node && node !== feed; node = node.parentElement) {
         for (const name of ["data-feed-element-id", "data-post-id", "post-id", "comment-id"]) {
           const value = node.getAttribute(name);
           if (!value) continue;
-          if (identity && identity !== value) {
-            waitingForRows = true;
-            return {index, id: null};
-          }
+          if (identity && identity !== value) return wait(index);
           identity = value;
         }
       }
       if (card.matches("shreddit-comment")) {
-        if (!COMMENT_ID.test(identity)) {
-          waitingForRows = true;
-          return {index, id: null};
-        }
+        if (!COMMENT_ID.test(identity)) return wait(index);
         return {index, id: identity};
       }
       return {index, id: `nonpost:${index}`, identity};

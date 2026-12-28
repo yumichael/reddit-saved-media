@@ -1533,3 +1533,31 @@ async function runAsyncChecks() {
 }
 """)
     assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
+
+
+@pytest.mark.parametrize("setup", [
+    'const row = new FakeElement("div", {feedindex:"2"});',
+    'const row = new FakeElement("article", {feedindex:"2", "data-post-id":"t3_post2"});',
+    'const row = new FakeElement("article", {"data-post-id":"t3_wrong"}); row.append(post(2));',
+])
+def test_unloaded_unfinished_indexed_row_keeps_warning_until_claimed(tmp_path, setup):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + setup + """
+feed.append(post(0), post(1), row);
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  replaceRows(2, 1, new FakeElement("div"));
+  assert(statusEl.textContent.includes("1 unidentified post card(s)"), statusEl.textContent);
+  confirmResult = false;
+  saveBtn.click();
+  assert(confirms.length === 1 && confirms[0].includes("unidentified"), "unloaded slot must warn");
+  assert(!exportedBlobs.length && !storageMap.has(targetKey), "declined partial save must not advance target");
+  replaceRows(2, 1, post(2));
+  assert(statusEl.textContent.includes("contiguous from top"), statusEl.textContent);
+  saveBtn.click();
+  await Promise.resolve();
+  assert(confirms.length === 1 && storageMap.has(targetKey), "verified post should clear warning and save cleanly");
+}
+""")
+    assert loaded.unidentified_count == 0
+    assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
