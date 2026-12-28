@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Saved Media Capture
 // @namespace    local.reddit-saved-media
-// @version      1.1.11
+// @version      1.1.12
 // @description  Capture Reddit Saved posts and source media metadata as Capture Contract v1 JSON
 // @match        https://www.reddit.com/user/*/saved*
 // @match        https://www.reddit.com/u/*/saved*
@@ -705,12 +705,14 @@
     function rowCard(row) {
       if (row.matches(CARD_SELECTOR)) return row;
       if (!row.matches("article")) return null;
-      // Replies belong to their enclosing card or nested article. Plain
-      // layout elements can separate independent cards in the same row.
-      const cards = [...row.querySelectorAll(CARD_SELECTOR)]
-        .filter(card => card.parentElement.closest(`article, ${CARD_SELECTOR}`) === row);
-      if (cards.length > 1) unexpectedLayout = true;
-      return cards.length === 1 ? cards[0] : null;
+      // Ignore nested replies, but count a separate post article even
+      // before Reddit inserts its card.
+      const selector = `article, ${CARD_SELECTOR}`;
+      const branches = [...row.querySelectorAll(selector)].filter(node =>
+        node.parentElement.closest(selector) === row &&
+        (!node.matches("article") || rowIdentity(node)?.startsWith("t3_")));
+      if (branches.length > 1) unexpectedLayout = true;
+      return branches.length === 1 && branches[0].matches(CARD_SELECTOR) ? branches[0] : null;
     }
 
     function feedRow(root, row) {
@@ -725,10 +727,15 @@
           identity = rowIdentity(node);
           if (identity) break;
         }
-        const cardId = card && (rowIdentity(card) || card.getAttribute("post-id") || card.getAttribute("comment-id"));
+        const comment = card?.getAttribute("comment-id");
+        const cardId = card && (rowIdentity(card) || card.getAttribute("post-id") ||
+          (COMMENT_ID.test(comment) ? comment : null));
+        const identities = [identity, cardId].filter(Boolean);
+        const link = card?.matches("shreddit-post") && postId(card.getAttribute("permalink"));
+        if (link) identities.push(`t3_${link}`);
         unfinishedRows.set(root, {
           index: prior?.index ?? index,
-          identities: prior?.identities.length ? prior.identities : [identity, cardId].filter(Boolean),
+          identities: prior?.identities.length ? prior.identities : identities,
         });
         waitingForRows = true;
         return {index, id: null};
@@ -758,7 +765,9 @@
           identity = value;
         }
       }
-      if (card.matches("shreddit-comment") && COMMENT_ID.test(identity)) return {index, id: identity};
+      if (card.matches("shreddit-comment")) {
+        return COMMENT_ID.test(identity) ? {index, id: identity} : unfinished();
+      }
       return {index, id: `nonpost:${index}`, identity};
     }
 

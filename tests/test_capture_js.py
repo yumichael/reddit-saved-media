@@ -847,6 +847,9 @@ async function runAsyncChecks() {
   assert(statusEl.textContent.includes("Waiting"), "unindexed row needs verification");
   barrier.setAttribute("feedindex", "3");
   activeObserverCb([{type:"attributes", target:barrier, attributeName:"feedindex"}]);
+  assert(statusEl.textContent.includes("Waiting"), "an index alone cannot identify a comment");
+  barrier.setAttribute("comment-id", "t1_barrier");
+  activeObserverCb([{type:"attributes", target:barrier, attributeName:"comment-id"}]);
   assert(statusEl.textContent.includes("contiguous from top"), "removal must preserve slot 1");
   const middle = removed[1];
   middle.parentElement = feed;
@@ -1853,3 +1856,74 @@ async function runAsyncChecks() {
 """)
         assert verified.skipped_indices == (1, 2)
         assert capture_mod.record_capture_coverage(db, verified).closed_gaps == (("post0", "post3"),)
+
+
+@pytest.mark.parametrize("attribute", ["data-feed-element-id", "data-post-id"])
+def test_unfinished_post_article_beside_comment_blocks_skip(tmp_path, attribute):
+    run_capture(tmp_path, COMMENT_FEED_JS + f'const attr = "{attribute}";' + """
+const row = comment("a");
+row.append(new FakeElement("article", {[attr]:"t3_missing"}));
+feed.append(post(0), row, post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(alerts[0]?.includes("Unexpected Saved layout"), statusEl.textContent);
+}
+""", blocked=True)
+
+
+def test_moving_blank_comment_cannot_fill_two_slots(tmp_path):
+    run_capture(tmp_path, COMMENT_FEED_JS + """
+const card = new FakeElement("shreddit-comment", {feedindex:"1"});
+feed.append(post(0), card, post(3));
+""", """
+async function runAsyncChecks() {
+  card.setAttribute("feedindex", "2");
+  activeObserverCb([{type:"attributes", target:card, attributeName:"feedindex"}]);
+  saveBtn.click();
+  assert(alerts[0]?.includes("Waiting"), statusEl.textContent);
+}
+""", blocked=True)
+
+
+@pytest.mark.parametrize("initial", ["", "invalid"])
+def test_indexed_comment_waits_for_valid_id_then_recovers(tmp_path, initial):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f'const initial = "{initial}";' + """
+const card = new FakeElement("shreddit-comment", {feedindex:"1", "comment-id":initial});
+feed.append(post(0), card, post(2));
+""", """
+async function runAsyncChecks() {
+  saveBtn.click();
+  assert(alerts[0]?.includes("Waiting") && !exportedBlobs.length && !storageMap.has(targetKey), "premature save");
+  card.setAttribute("comment-id", "t1_ready");
+  activeObserverCb([{type:"attributes", target:card, attributeName:"comment-id"}]);
+  saveBtn.click();
+  assert(!confirms.length, "verified comment should resolve the gap");
+}
+""")
+    assert loaded.skipped_indices == (1,)
+    assert not loaded.internal_gaps
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_permalink_only_post_waits_for_matching_wrapper(tmp_path, matching):
+    loaded = run_capture(tmp_path, COMMENT_FEED_JS + f'const matching = {json.dumps(matching)};' + """
+const article = new FakeElement("article", {"data-post-id":"t3_wrong"});
+const card = post(1);
+card.attrs.delete("post-id");
+card.setAttribute("permalink", "/r/example/comments/post1/title/");
+article.append(card);
+feed.append(post(0), article, post(2));
+""", """
+async function runAsyncChecks() {
+  assert(statusEl.textContent.includes("Waiting"), statusEl.textContent);
+  if (matching) {
+    article.setAttribute("data-post-id", "t3_post1");
+    activeObserverCb([{type:"attributes", target:article, attributeName:"data-post-id"}]);
+  } else replaceRows(1, 1, comment("other"));
+  saveBtn.click();
+  assert(!confirms.length, "unexpected partial save");
+}
+""", blocked=not matching)
+    if matching:
+        assert loaded.contiguous_runs == (("post0", "post1", "post2"),)
