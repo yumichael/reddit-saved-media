@@ -882,9 +882,9 @@
       const blocker = document.querySelector("shreddit-feed") !== feed ?
         "Saved feed replaced. Reload Saved and capture again from the top." :
         orderChanged ? "Saved order changed. Reload Saved and capture again from the top." :
-        unexpectedLayout ? "Unexpected Saved layout. Multiple rows share one feed position. Reload Saved and capture again." :
+        unexpectedLayout ? "Unexpected Saved layout. Multiple rows share one feed position. Reload Saved and capture again from the top." :
         waitingForRows ?
-          "Waiting for Saved cards to load. Scroll back over unfinished rows or reload Saved and capture again." : "";
+          "Waiting for Saved cards to load. Scroll back over unfinished rows or reload Saved and capture again from the top." : "";
       if (entries.length > 0 && !startsAtTop) {
         if (firstIndex === null) {
           warnings.push("top post is missing feedindex (cannot verify start of Saved)");
